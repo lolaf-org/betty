@@ -25,36 +25,37 @@ class FileDescriptorBoxingCheckTest {
 
     private static final String EPOLL = "sun.nio.ch.EPollSelectorImpl";
     private static final LongPredicate DEFAULT_CACHE = value -> value <= 127;
+    private static final long OPEN = 152;
 
     @Test
     void warnsWhenTheDescriptorsOutgrowTheCache() {
-        assertThat(FileDescriptorBoxingCheck.warning(EPOLL, 65536, DEFAULT_CACHE))
-                .hasValueSatisfying(warning -> assertThat(warning).contains("-XX:AutoBoxCacheMax", "65536"));
+        assertThat(FileDescriptorBoxingCheck.warning(EPOLL, 65536, OPEN, DEFAULT_CACHE))
+                .hasValueSatisfying(warning -> assertThat(warning).contains("-XX:AutoBoxCacheMax", "152 open", "limit, 65536"));
     }
 
     @Test
     void warnsOnKqueue() {
-        assertThat(FileDescriptorBoxingCheck.warning("sun.nio.ch.KQueueSelectorImpl", 65536, DEFAULT_CACHE)).isPresent();
+        assertThat(FileDescriptorBoxingCheck.warning("sun.nio.ch.KQueueSelectorImpl", 65536, OPEN, DEFAULT_CACHE)).isPresent();
     }
 
     @Test
     void isSilentOnceTheCacheIsWidened() {
-        assertThat(FileDescriptorBoxingCheck.warning(EPOLL, 524288, value -> value <= 65536)).isEmpty();
+        assertThat(FileDescriptorBoxingCheck.warning(EPOLL, 524288, OPEN, value -> value <= 65536)).isEmpty();
     }
 
     @Test
     void isSilentWhenNoDescriptorCanPassTheDefaultCache() {
-        assertThat(FileDescriptorBoxingCheck.warning(EPOLL, 129, DEFAULT_CACHE)).isPresent();
-        assertThat(FileDescriptorBoxingCheck.warning(EPOLL, 128, DEFAULT_CACHE)).isEmpty();
+        assertThat(FileDescriptorBoxingCheck.warning(EPOLL, 129, OPEN, DEFAULT_CACHE)).isPresent();
+        assertThat(FileDescriptorBoxingCheck.warning(EPOLL, 128, OPEN, DEFAULT_CACHE)).isEmpty();
     }
 
     @Test
     void isSilentForASelectorThatDoesNotBox() {
-        assertThat(FileDescriptorBoxingCheck.warning("sun.nio.ch.PollSelectorImpl", 65536, DEFAULT_CACHE)).isEmpty();
+        assertThat(FileDescriptorBoxingCheck.warning("sun.nio.ch.PollSelectorImpl", 65536, OPEN, DEFAULT_CACHE)).isEmpty();
     }
 
     @Test
     void isSilentWhenTheLimitIsUnknown() {
-        assertThat(FileDescriptorBoxingCheck.warning(EPOLL, -1, DEFAULT_CACHE)).isEmpty();
+        assertThat(FileDescriptorBoxingCheck.warning(EPOLL, -1, OPEN, DEFAULT_CACHE)).isEmpty();
     }
 }

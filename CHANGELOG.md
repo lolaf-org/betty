@@ -9,6 +9,15 @@ cut: the release workflow refuses to run without one, and the GitHub Release for
 with that section as its body. Write it in the commit that precedes the release, together with the
 matching `[x.y.z]:` link definition at the foot of the file.
 
+## [Unreleased]
+
+### Changed
+
+- **The `-XX:AutoBoxCacheMax` warning now says what to set it to.** It explains the cost, garbage made on the IO
+  threads, and gives the number of descriptors the process has open as the starting point. It used to suggest the
+  descriptor limit, often hundreds of thousands, which makes the JVM allocate an `Integer` for each at startup and
+  wastes megabytes of heap.
+
 ## [0.9.6] - 2026-11-27
 
 ### Added

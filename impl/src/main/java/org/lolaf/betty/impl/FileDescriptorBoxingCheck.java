@@ -39,10 +39,15 @@ class FileDescriptorBoxingCheck {
     private static final Set<String> BOXING_SELECTORS = Set.of("sun.nio.ch.EPollSelectorImpl", "sun.nio.ch.KQueueSelectorImpl");
     private static final AtomicBoolean CHECKED = new AtomicBoolean();
     private static final int DEFAULT_CACHE_HIGH = 127;
+    private static final long UNKNOWN = -1;
 
     static void check(Selector selector) {
         if (!CHECKED.getAndSet(true)) {
-            warning(selector.getClass().getName(), maxFileDescriptors(), FileDescriptorBoxingCheck::isCached).ifPresent(log::warn);
+            Optional<UnixOperatingSystemMXBean> os = unixOperatingSystem();
+            warning(selector.getClass().getName(),
+                    os.map(UnixOperatingSystemMXBean::getMaxFileDescriptorCount).orElse(UNKNOWN),
+                    os.map(UnixOperatingSystemMXBean::getOpenFileDescriptorCount).orElse(UNKNOWN),
+                    FileDescriptorBoxingCheck::isCached).ifPresent(log::warn);
         }
     }
 
@@ -50,28 +55,32 @@ class FileDescriptorBoxingCheck {
      * Only a cache left at its default is reported: one widened on purpose but short of the limit is the operator's
      * call, since the limit is often far above the descriptors a process really uses.
      *
-     * @param maxFileDescriptors the process's descriptor limit, negative when unknown
+     * @param maxFileDescriptors  the process's descriptor limit, negative when unknown
+     * @param openFileDescriptors the descriptors open now, which the highest one in use roughly follows
      */
-    static Optional<String> warning(String selectorClassName, long maxFileDescriptors, LongPredicate cached) {
+    static Optional<String> warning(String selectorClassName, long maxFileDescriptors, long openFileDescriptors,
+                                    LongPredicate cached) {
         if (!BOXING_SELECTORS.contains(selectorClassName) || maxFileDescriptors <= DEFAULT_CACHE_HIGH + 1
                 || cached.test(DEFAULT_CACHE_HIGH + 1)) {
             return Optional.empty();
         }
         return Optional.of(String.format("The JDK selector allocates an Integer on every ready event of a file descriptor"
-                + " above 127, and this process may open up to %d: set -XX:AutoBoxCacheMax to the highest descriptor it"
-                + " uses, at most %d, to keep the IO threads allocation free", maxFileDescriptors, maxFileDescriptors));
+                + " above 127, so the IO threads make garbage. Set -XX:AutoBoxCacheMax above the highest descriptor this"
+                + " process will use: it has %d open, and each connection adds one. Setting it to the descriptor limit,"
+                + " %d, would waste heap: the JVM creates every cached Integer at startup, about 20 bytes each",
+                openFileDescriptors, maxFileDescriptors));
     }
 
     private static boolean isCached(long value) {
         return value <= Integer.MAX_VALUE && Integer.valueOf((int) value) == Integer.valueOf((int) value);
     }
 
-    private static long maxFileDescriptors() {
+    private static Optional<UnixOperatingSystemMXBean> unixOperatingSystem() {
         try {
             OperatingSystemMXBean os = ManagementFactory.getOperatingSystemMXBean();
-            return os instanceof UnixOperatingSystemMXBean ? ((UnixOperatingSystemMXBean) os).getMaxFileDescriptorCount() : -1;
+            return os instanceof UnixOperatingSystemMXBean ? Optional.of((UnixOperatingSystemMXBean) os) : Optional.empty();
         } catch (LinkageError absentManagementModule) {
-            return -1;
+            return Optional.empty();
         }
     }
 }
