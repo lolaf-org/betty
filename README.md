@@ -1,6 +1,7 @@
 # Betty
 
 [![build](https://github.com/lolaf-org/betty/actions/workflows/build.yml/badge.svg)](https://github.com/lolaf-org/betty/actions/workflows/build.yml)
+[![Maven Central](https://img.shields.io/maven-central/v/org.lolaf.betty/betty-api)](https://central.sonatype.com/artifact/org.lolaf.betty/betty-api)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE.txt)
 
 Asynchronous NIO networking for Java that must not allocate or block on its hot path.
