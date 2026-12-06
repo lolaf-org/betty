@@ -17,10 +17,6 @@
     </description>
 
     <!-- A module is reported only once it is listed here -->
-    <properties>
-        <delombok.skip>true</delombok.skip>
-    </properties>
-
     <dependencies>
         <dependency>
             <groupId>org.lolaf.betty</groupId>
