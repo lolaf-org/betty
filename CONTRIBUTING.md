@@ -9,6 +9,9 @@ can be is *narrow*: one topic, tests that fail without it, and a description of 
 ./mvnw -T1C clean install
 ```
 
+The plugin versions, the test libraries and the release setup come from the parent POM,
+[`org.lolaf:lolaf-parent`](https://github.com/lolaf-org/parent-pom); its README lists the properties a module can set.
+
 **JDK 17 or newer is required to build**, even though the library itself runs on JDK 11 and ships Java 11 bytecode:
 the test stack needs 17, and the shared surefire arguments include a flag that JDK 16 and older reject outright. The
 build enforces this and says so.

@@ -16,27 +16,11 @@ updates:
     commit-message:
       prefix: deps
 
-    # Without grouping this is two dozen pinned versions arriving one pull request at a time
     groups:
-      maven-plugins:
-        patterns:
-          - "org.apache.maven.plugins:*"
-          - "org.codehaus.mojo:*"
-          - "org.sonatype.central:*"
-          - "com.mycila:license-maven-plugin"
-          - "org.projectlombok:lombok-maven-plugin"
-      test-libraries:
-        patterns:
-          - "org.junit:*"
-          - "org.junit.jupiter:*"
-          - "org.mockito:*"
-          - "org.assertj:*"
-          - "org.awaitility:*"
       # Only the benchmarks module compiles against these, and nothing published depends on them:
       # they are the stacks betty is measured against, so they move together or not at all.
       benchmark-libraries:
         patterns:
-          - "org.openjdk.jmh:*"
           - "io.aeron:*"
           - "io.netty:*"
           - "org.eclipse.jetty:*"
