@@ -99,6 +99,9 @@
         <surefire.argLine.extra />
         <!-- Filled by the JaCoCo agent; empty so that surefire's @{argLine} still resolves with -Djacoco.skip -->
         <argLine />
+        <sonar.host.url>https://sonarcloud.io</sonar.host.url>
+        <sonar.organization>lolaf-org</sonar.organization>
+        <sonar.projectKey>lolaf-org_betty</sonar.projectKey>
         <sonar.coverage.jacoco.xmlReportPaths>
             ${maven.multiModuleProjectDirectory}/betty-coverage-report/target/site/jacoco-aggregate/jacoco.xml
         </sonar.coverage.jacoco.xmlReportPaths>

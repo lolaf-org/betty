@@ -13,9 +13,8 @@ permissions:
 
 jobs:
   sonar:
-    uses: lolaf-org/workflows/.github/workflows/maven-sonar.yml@v1.2.1
+    uses: lolaf-org/workflows/.github/workflows/maven-sonar.yml@v2.0.0
     with:
-      project-key: lolaf-org_betty
       extra-maven-args: -T1C -Dmaven.test.failure.ignore=true
       timeout-minutes: 45
     secrets: inherit
