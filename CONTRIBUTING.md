@@ -23,8 +23,7 @@ Several things fail the build that are easy to trip over and easy to fix:
 - **Javadoc references.** Javadoc runs with `-Xdoclint:all,-missing`, so a `{@link}`, `@see` or `@throws` that does
   not resolve is an error, as is raw HTML in a comment — write `{@code List<String>}`, not `List<String>`. It reads a
   delomboked copy of the sources, which is why a `{@link}` to a Lombok-generated accessor resolves.
-- **Licence headers.** Every source file carries the Apache header from `HEADER.txt`; `./mvnw license:format` adds it
-  to a new file.
+- **Licence headers.** Every source file carries the Apache header; `./mvnw license:format` adds it to a new file.
 - **The module path.** `betty-module-path-test` resolves the built jars as JPMS modules, so two jars may never
   contribute the same package, and every jar needs its `automatic.module.name` property. A new module that forgets it
   fails that test rather than shipping a name derived from its filename.

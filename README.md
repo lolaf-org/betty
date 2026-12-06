@@ -256,7 +256,7 @@ The build also gates on things worth knowing about before you send a change:
 - **Javadoc references** — `maven-javadoc-plugin` runs with `-Xdoclint:all,-missing`, so a `{@link}` that does not
   resolve fails the build. Lombok-generated accessors are visible to it because javadoc reads a delomboked copy of
   the sources rather than the originals.
-- **Licence headers** — `license-maven-plugin` checks every source file against `HEADER.txt`.
+- **Licence headers** — `license-maven-plugin` checks the header of every source file.
 - **The module path** — `betty-module-path-test` resolves the published jars as JPMS modules and fails if a package
   is ever contributed by more than one of them. That is a real defect that only shows up for consumers with their own
   `module-info`, and no other test would catch it.
