@@ -1,8 +1,10 @@
 name: sonar
 
-# Run by hand, from the branch to analyse.
+# Weekly on main, or by hand from the branch to analyse.
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '7 3 * * 0'
 
 concurrency:
   group: sonar-${{ github.ref }}
