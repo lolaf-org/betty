@@ -146,6 +146,7 @@ public abstract class AbstractTest {
         IOEventsListener mock = mock(IOEventsListener.class);
         // a mock answers false where the interface defaults to true, which on this one means "do not connect at all"
         when(mock.isReadyToConnect(any())).thenReturn(true);
+        doCallRealMethod().when(mock).onTask(any(), any(), any());
         doAnswer(invocationOnMock -> {
             ByteBuffer byteBuffer = invocationOnMock.getArgument(1);
             byteBuffer.position(byteBuffer.limit());

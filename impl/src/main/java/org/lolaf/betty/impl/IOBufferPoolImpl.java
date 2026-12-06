@@ -87,7 +87,9 @@ class IOBufferPoolImpl implements IOBufferPool {
             totalHits += zones[i].getBufferPoolHit();
             totalRequests += zones[i].onStats(ioBufferPoolStats, ioSession);
         }
-        ioBufferPoolStats.onHitRatio(ioSession, totalRequests, (double) totalHits / totalRequests);
+        if (totalRequests > 0) {
+            ioBufferPoolStats.onHitRatio(ioSession, totalRequests, (double) totalHits / totalRequests);
+        }
         ioBufferPoolStats.onOversizeBufferMiss(ioSession, localOversizeCapacityMiss);
         ioBufferPoolStats.endStatsCollection(ioSession);
     }

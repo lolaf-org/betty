@@ -25,6 +25,7 @@ import javax.net.ssl.SSLHandshakeException;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.security.cert.Certificate;
+import java.util.function.BiConsumer;
 
 @AllArgsConstructor
 @Slf4j
@@ -88,6 +89,14 @@ class FailSafeIOEventsListener implements IOEventsListener {
             log.error("Failed to call onWrite()", ex);
             onError(session, ex);
         }
+    }
+
+    /**
+     * Not guarded: the session reports a task that fails to the task's callback.
+     */
+    @Override
+    public void onTask(IOSession session, Runnable task, BiConsumer<Runnable, Exception> taskCallback) {
+        ioEventsListener.onTask(session, task, taskCallback);
     }
 
     @Override

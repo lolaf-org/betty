@@ -110,7 +110,8 @@ public interface IOBufferPoolStats {
     }
 
     /**
-     * The pool's hit ratio over the period, across every zone.
+     * The pool's hit ratio over the period, across every zone. Not called for a period without a borrow, which has
+     * no ratio.
      *
      * @param ioSession     the session
      * @param totalRequests how many buffers were asked for

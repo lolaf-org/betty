@@ -18,6 +18,15 @@ matching `[x.y.z]:` link definition at the foot of the file.
   descriptor limit, often hundreds of thousands, which makes the JVM allocate an `Integer` for each at startup and
   wastes megabytes of heap.
 
+### Fixed
+
+- **A listener's `onTask` is now called.** `IOEventsListener.onTask` lets an application decide how a task given to
+  `IOSession.processTask` runs, such as handing it to another thread. An override was never called: the task always
+  ran on the IO thread as the default does. A listener overriding `onTask` now runs every task of its sessions, so
+  check that the override runs the task and calls its callback.
+- **`IOBufferPoolStats.onHitRatio` is no longer called with `NaN`.** A period in which the pool was asked for no buffer
+  has no hit ratio, and reported `NaN` with zero requests. `onHitRatio` is now skipped for such a period.
+
 ## [0.9.6] - 2026-11-27
 
 ### Added

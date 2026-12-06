@@ -45,6 +45,7 @@ class IOWorkersGroupImplTest {
     private static IOEventsListener mockEventsListener() {
         IOEventsListener mock = mock(IOEventsListener.class);
         when(mock.isReadyToConnect(any())).thenReturn(true);
+        doCallRealMethod().when(mock).onTask(any(), any(), any());
         doAnswer(inv -> {
             ByteBuffer bb = inv.getArgument(1);
             bb.position(bb.limit());

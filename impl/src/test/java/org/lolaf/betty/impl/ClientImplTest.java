@@ -457,6 +457,44 @@ class ClientImplTest extends AbstractTest {
     }
 
     @Test
+    void aListenerThatTakesOverTaskExecutionIsHandedEveryTask() {
+        setupTestEnvAndWaitForConnections();
+        AtomicInteger handedToTheListener = new AtomicInteger();
+        doAnswer(invocation -> {
+            handedToTheListener.incrementAndGet();
+            return invocation.callRealMethod();
+        }).when(clientIoEventsListener).onTask(any(), any(), any());
+        AtomicBoolean ran = new AtomicBoolean();
+
+        clientIOsession.processTask(() -> ran.set(true));
+
+        await().untilTrue(ran);
+        assertThat(handedToTheListener).hasValue(1);
+    }
+
+    @Test
+    void aClientItsListenerHoldsBackConnectsOnlyOnceTheListenerIsReady() {
+        setupTestEnv(getTestClientBuilder().toBuilder().connectionRetry(Duration.ofMillis(20)).build(), getTestServerBuilder());
+        AtomicBoolean ready = new AtomicBoolean();
+        AtomicInteger asked = new AtomicInteger();
+        when(clientIoEventsListener.isReadyToConnect(any())).thenAnswer(invocation -> {
+            asked.incrementAndGet();
+            return ready.get();
+        });
+        server.start();
+        client.start();
+
+        await().untilAtomic(asked, Matchers.greaterThanOrEqualTo(3));
+        assertThat(client.isConnected()).isFalse();
+        verify(serverIoEventsListener, never()).onConnected(any());
+
+        ready.set(true);
+
+        waitForConnection(clientIoEventsListener);
+        assertThat(client.isConnected()).isTrue();
+    }
+
+    @Test
     void testTaskExecutionWithNoCallback() {
         setupTestEnvAndWaitForConnections();
 
