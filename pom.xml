@@ -76,6 +76,7 @@
         <release.extraArguments />
         <lombok-maven-plugin.version>1.18.20.0</lombok-maven-plugin.version>
         <license-maven-plugin.version>5.1.2</license-maven-plugin.version>
+        <jacoco-maven-plugin.version>0.8.16</jacoco-maven-plugin.version>
         <versions-maven-plugin.version>2.25.3</versions-maven-plugin.version>
 
         <!-- Assembled once here so a module can add to it without restating it. A module must never
@@ -96,6 +97,11 @@
             ${surefire.argLine.extra}
         </surefire.argLine>
         <surefire.argLine.extra />
+        <!-- Filled by the JaCoCo agent; empty so that surefire's @{argLine} still resolves with -Djacoco.skip -->
+        <argLine />
+        <sonar.coverage.jacoco.xmlReportPaths>
+            ${maven.multiModuleProjectDirectory}/betty-coverage-report/target/site/jacoco-aggregate/jacoco.xml
+        </sonar.coverage.jacoco.xmlReportPaths>
         <automatic.module.name>org.lolaf.betty.MODULE.NAME.NOT.SET</automatic.module.name>
         <license.source.dir>${project.basedir}/..</license.source.dir>
         <delombok.skip>false</delombok.skip>
@@ -109,6 +115,7 @@
         <module>benchmarks</module>
         <module>examples</module>
         <module>module-path-test</module>
+        <module>betty-coverage-report</module>
     </modules>
 
     <scm child.scm.connection.inherit.append.path="false" child.scm.developerConnection.inherit.append.path="false" child.scm.url.inherit.append.path="false">
@@ -279,7 +286,7 @@
                     <artifactId>maven-surefire-plugin</artifactId>
                     <version>${maven-surefire-plugin.version}</version>
                     <configuration>
-                        <argLine>${surefire.argLine}</argLine>
+                        <argLine>@{argLine} ${surefire.argLine}</argLine>
                     </configuration>
                 </plugin>
                 <plugin>
@@ -306,6 +313,19 @@
             </plugins>
         </pluginManagement>
         <plugins>
+            <plugin>
+                <groupId>org.jacoco</groupId>
+                <artifactId>jacoco-maven-plugin</artifactId>
+                <version>${jacoco-maven-plugin.version}</version>
+                <executions>
+                    <execution>
+                        <id>jacoco-agent</id>
+                        <goals>
+                            <goal>prepare-agent</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.projectlombok</groupId>
                 <artifactId>lombok-maven-plugin</artifactId>
@@ -507,6 +527,7 @@
                                 <excludeArtifact>betty-benchmarks</excludeArtifact>
                                 <excludeArtifact>betty-examples</excludeArtifact>
                                 <excludeArtifact>betty-module-path-test</excludeArtifact>
+                                <excludeArtifact>betty-coverage-report</excludeArtifact>
                             </excludeArtifacts>
                         </configuration>
                     </plugin>

@@ -16,6 +16,7 @@
     </description>
 
     <properties>
+        <sonar.skip>true</sonar.skip>
         <automatic.module.name>org.lolaf.betty.benchmarks</automatic.module.name>
     </properties>
     <packaging>jar</packaging>
