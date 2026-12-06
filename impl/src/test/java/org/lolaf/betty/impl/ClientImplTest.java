@@ -132,6 +132,8 @@ class ClientImplTest extends AbstractTest {
                 .build();
 
         setupTestEnvAndWaitForConnections(clientBuilder, getTestServerBuilder());
+
+        assertThat(client.isConnected()).isTrue();
     }
 
     @ParameterizedTest
@@ -142,6 +144,8 @@ class ClientImplTest extends AbstractTest {
                 .build(), serverBuilder);
 
         startAndWaitForConnections();
+
+        assertThat(client.isConnected()).isTrue();
     }
 
     @ParameterizedTest

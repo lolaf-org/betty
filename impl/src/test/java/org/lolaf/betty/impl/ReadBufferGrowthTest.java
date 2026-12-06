@@ -204,6 +204,8 @@ class ReadBufferGrowthTest extends AbstractTest {
 
         setupTestEnvAndWaitForConnections(getTestClientBuilder().toBuilder().ioSettings(noGrowth).build(),
                 getTestServerBuilder().toBuilder().ioSettings(noGrowth).build());
+
+        assertThat(client.isConnected()).isTrue();
     }
 
     /**
