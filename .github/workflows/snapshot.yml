@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   snapshot:
-    uses: lolaf-org/workflows/.github/workflows/maven-snapshot.yml@v1.1.1
+    uses: lolaf-org/workflows/.github/workflows/maven-snapshot.yml@v1.2.1
     with:
       skip-tests: ${{ inputs.skipTests }}
       timeout-minutes: 45
