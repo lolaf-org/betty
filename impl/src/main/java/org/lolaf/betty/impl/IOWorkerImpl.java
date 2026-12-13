@@ -515,6 +515,7 @@ class IOWorkerImpl implements IOWorker {
         registeredSessions.add(session);
         ioSessionRingBufferStates.put(session, new RingBufferStates());
         computeTrackReceiveTime();
+        watchHandshake(session);
         log.info("IOSession {} has been attached to IOWorker {}", session.getId(), this.getName());
         session.onAttached();
     }
@@ -823,12 +824,10 @@ class IOWorkerImpl implements IOWorker {
         }
     }
 
-    /**
-     * Tells the run loop that a handshake is outstanding on this worker, so that it starts looking for expired ones.
-     * Only ever raised here and recomputed by {@link #expireTimedOutHandshakes()}.
-     */
-    void onHandshakeStarted() {
-        pendingHandshakesCount++;
+    private void watchHandshake(IOSessionImpl session) {
+        if (session instanceof SecureIOSession && ((SecureIOSession) session).isHandshaking()) {
+            pendingHandshakesCount++;
+        }
     }
 
     private void registerInternal(boolean clientSession, SocketChannel socket, BaseBuilder baseBuilder) throws IOException {
@@ -863,9 +862,7 @@ class IOWorkerImpl implements IOWorker {
                 registeredSessions.add(ioSession);
                 ioSessionRingBufferStates.put(ioSession, new RingBufferStates());
                 computeTrackReceiveTime();
-                if (ioSession instanceof SecureIOSession && ((SecureIOSession) ioSession).isHandshaking()) {
-                    onHandshakeStarted();
-                }
+                watchHandshake(ioSession);
             } else {
                 ioSession.getIoEventsListener().onSessionRejected(ioSession);
                 ioSession.closeNeverConnected();

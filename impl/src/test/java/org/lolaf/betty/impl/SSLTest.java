@@ -21,6 +21,7 @@ import org.lolaf.betty.api.ClientBuilder;
 import org.lolaf.betty.api.io.IOEventsListener;
 import org.lolaf.betty.api.io.IOSession;
 import org.lolaf.betty.api.io.IOWorker;
+import org.lolaf.betty.api.io.IOWorkersGroup;
 import org.lolaf.betty.api.settings.IOSettings;
 import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
 import org.lolaf.betty.api.settings.SSLSettings;
@@ -134,6 +135,31 @@ class SSLTest extends AbstractTest {
             while (silentPeer.read(alert) >= 0) {
                 alert.clear();
             }
+        }
+    }
+
+    @Test
+    void aSilentPeerIsTimedOutByTheWorkerItsSessionMovedTo() throws Exception {
+        int port = TestPorts.findFree();
+        IOWorkersGroup group = IOWorkersGroupSettings.builder().id("tls-moved")
+                .ioWorkerLoadBalancer((channel, ioWorkers) -> ioWorkers[0])
+                .clearIoThreadGroups()
+                .ioThreadGroup(IOWorkersGroupSettings.IOThreadGroup.builder().ioThreadCount(2).build())
+                .build().newInstance();
+        setupTestEnv(sslClientBuilder(port), getTestServerBuilder(port).toBuilder()
+                .serverSSLSettings(ServerSSLSettings.builder().sslContext(getServerSSLContext()).handshakeTimeout(Duration.ofSeconds(1)).build())
+                .ioWorkersGroup(group)
+                .build());
+        server.start();
+
+        try (SocketChannel ignored = SocketChannel.open(new InetSocketAddress("localhost", port))) {
+            IOWorker first = group.getIOWorkers().get(0);
+            IOWorker second = group.getIOWorkers().get(1);
+            await().until(() -> first.getRegisteredSessionsCount() == 1);
+            first.migrateIOSession(first.getRegisteredSessions().get(0), second).get();
+
+            verify(serverIoEventsListener, timeout(5_000)).onFailedSSLHandshake(any(), any());
+            await().until(() -> second.getRegisteredSessionsCount() == 0);
         }
     }
 
