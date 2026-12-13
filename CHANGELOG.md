@@ -47,6 +47,8 @@ matching `[x.y.z]:` link definition at the foot of the file.
   turned off. Turning `IOWorkerStats` off also stopped it from measuring anything.
 - **`IOWorkerStats` were collected only once**, unless the group used `MinIOThreadLoadSessionLoadBalancer`. They also had no
   read time for TLS sessions.
+- **A session stopped while rebalancing moved it could stay in memory** and go on counting as a session of its IO thread.
+- **A session could go silent, its connection left open**, when several sessions left the same IO thread at the same moment.
 - **`IOStats.onSocketRead` and `onSocketWrite` received zero as start time**, unless `IOWorkerStats` were on.
 - **`IOEventsListener.onTask` was never called.** If you override it, check that it runs the task and calls its callback: it
   now receives every task given to `IOSession.processTask`.

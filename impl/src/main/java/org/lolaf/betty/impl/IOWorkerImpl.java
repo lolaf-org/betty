@@ -510,13 +510,21 @@ class IOWorkerImpl implements IOWorker {
     private void attach(IOSessionImpl session) throws IOException {
         session.attachToIOWorker(selector, selectStrategy, this::onSessionStopped, this::onIOSessionTasksBufferFull,
                 this::onIOSessionWritesBufferFull, this.ioWorkerThread, this);
-        registeredSessions.add(session);
         session.onIOWorkerStatsEnabled(isCollectingStatistics());
+        addRegisteredSession(session);
+        log.info("IOSession {} has been attached to IOWorker {}", session.getId(), this.getName());
+        session.onAttached();
+    }
+
+    private void addRegisteredSession(IOSessionImpl session) {
+        registeredSessions.add(session);
         ioSessionRingBufferStates.put(session, new RingBufferStates());
         computeTrackReceiveTime();
         watchHandshake(session);
-        log.info("IOSession {} has been attached to IOWorker {}", session.getId(), this.getName());
-        session.onAttached();
+        if (!session.isStarted()) {
+            // its stop may have told the worker it came from, or this one before it was added
+            onSessionStopped(session);
+        }
     }
 
     /**
@@ -858,10 +866,7 @@ class IOWorkerImpl implements IOWorker {
                     // stopped from inside start, by a failed TLS handshake or a stop() in onConnected: already cleaned up
                     return;
                 }
-                registeredSessions.add(ioSession);
-                ioSessionRingBufferStates.put(ioSession, new RingBufferStates());
-                computeTrackReceiveTime();
-                watchHandshake(ioSession);
+                addRegisteredSession(ioSession);
             } else {
                 ioSession.getIoEventsListener().onSessionRejected(ioSession);
                 ioSession.closeNeverConnected();

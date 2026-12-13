@@ -113,7 +113,7 @@ class IOSessionImpl implements IOSession {
     private final CompletionStage<Void> whenDisconnected;
     private volatile ConnectionState connectionState;
     private boolean insideWriteCycle;
-    private Consumer<IOSession> sessionStoppedConsumer;
+    private volatile Consumer<IOSession> sessionStoppedConsumer;
     private Thread ioWorkerThread;
     private RetryStrategy ioThreadSocketWriteRequestsRetryStrategy;
     private RetryStrategy ioThreadTaskRequestsRetryStrategy;

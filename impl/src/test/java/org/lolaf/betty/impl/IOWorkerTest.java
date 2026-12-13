@@ -48,6 +48,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.awaitility.Awaitility.await;
@@ -697,6 +698,7 @@ class IOWorkerTest {
             assertThat(disconnected.await(10, TimeUnit.SECONDS)).isTrue();
             assertThat(disconnectedOn.get()).as("disconnected on the target IO thread").isSameAs(targetThread.get());
             assertThat(migration).isCompleted();
+            assertThat(target.getRegisteredSessions()).as("the target worker let the session go").doesNotContain(migrating);
             assertThat(peer.read(ByteBuffer.allocate(1))).as("the peer sees the socket closed").isEqualTo(-1);
         } finally {
             release.countDown();
@@ -854,6 +856,56 @@ class IOWorkerTest {
             target.stop(Deadline.immediate());
             for (SocketChannel socket : sockets) {
                 close(socket);
+            }
+        }
+    }
+
+    @Test
+    void sessionsWithDataToReadMoveInTheSameCycle() throws Exception {
+        int migrations = 8;
+        startWorker("moving-together");
+        IOWorkerImpl target = new IOWorkerImpl("moving-together-target", IOWorkersGroupSettings.builder().id("moving-together-target").build(),
+                IOWorkersGroupSettings.IOThreadGroup.builder().build()).start();
+        List<SocketChannel> sockets = new ArrayList<>();
+        List<SocketChannel> peers = new ArrayList<>();
+        CountingListener moved = new CountingListener();
+        try {
+            for (int i = 0; i < migrations; i++) {
+                sockets.add(SocketChannel.open(peerListener.getLocalAddress()));
+                peers.add(peerListener.accept());
+                worker.register(true, sockets.get(i), ClientBuilder.builder().id("moving-" + i).ioEventsListener(moved).build());
+            }
+            await().atMost(Duration.ofSeconds(10)).until(() -> worker.getRegisteredSessionsCount() == migrations);
+            List<IOSession> toMigrate = worker.getRegisteredSessions();
+            CompletableFuture<List<CompletableFuture<Void>>> submitted = new CompletableFuture<>();
+            registeredSocket = SocketChannel.open(peerListener.getLocalAddress());
+            peer = peerListener.accept();
+            worker.register(true, registeredSocket, ClientBuilder.builder().id("moving-trigger").ioEventsListener((session, message, localReceiveTimeInNanos) -> {
+                message.position(message.limit());
+                try {
+                    for (SocketChannel movingPeer : peers) {
+                        movingPeer.write(ByteBuffer.wrap(new byte[]{1}));
+                    }
+                } catch (IOException e) {
+                    submitted.completeExceptionally(e);
+                }
+                submitted.complete(toMigrate.stream().map(moving -> worker.migrateIOSession(moving, target)).collect(Collectors.toList()));
+            }).build());
+            await().atMost(Duration.ofSeconds(10)).until(() -> worker.getRegisteredSessionsCount() == migrations + 1);
+
+            writeToPeer("move them all");
+
+            for (CompletableFuture<Void> migration : submitted.get(10, TimeUnit.SECONDS)) {
+                assertThat(migration).succeedsWithin(Duration.ofSeconds(10));
+            }
+            await().atMost(Duration.ofSeconds(10)).until(() -> moved.bytesRead.get() == migrations);
+        } finally {
+            target.stop(Deadline.immediate());
+            for (SocketChannel socket : sockets) {
+                close(socket);
+            }
+            for (SocketChannel movingPeer : peers) {
+                close(movingPeer);
             }
         }
     }
