@@ -31,7 +31,7 @@ import org.lolaf.betty.benchmarks.impl.AbstractClientBenchmark;
 import org.lolaf.betty.benchmarks.impl.BenchmarkServer;
 import org.lolaf.betty.benchmarks.impl.ClientSettings;
 import lombok.extern.slf4j.Slf4j;
-import net.openhft.affinity.Affinity;
+import org.lolaf.betty.benchmarks.CorePinning;
 import org.lolaf.ringos.idling.BusySpinIdleStrategy;
 import org.lolaf.ringos.threading.FastThreadLocalThread;
 import org.openjdk.jmh.annotations.Scope;
@@ -109,7 +109,7 @@ public class BettyClient extends AbstractClientBenchmark {
         public FastThreadLocalThreadWithAffinity(Runnable target) {
             super(() -> {
                 log.info("Setting IO core affinity to core {}", IO_THREAD_CORE_AFFINITY);
-                Affinity.setAffinity(AbstractClientBenchmark.IO_THREAD_CORE_AFFINITY);
+                CorePinning.pinCurrentThreadTo(AbstractClientBenchmark.IO_THREAD_CORE_AFFINITY);
                 target.run();
             });
         }

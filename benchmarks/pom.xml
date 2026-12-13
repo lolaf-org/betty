@@ -74,11 +74,6 @@
             <artifactId>jmh-generator-annprocess</artifactId>
             <scope>provided</scope>
         </dependency>
-        <dependency>
-            <groupId>net.openhft</groupId>
-            <artifactId>affinity</artifactId>
-            <version>2026.2</version>
-        </dependency>
     </dependencies>
 
     <build>

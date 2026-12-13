@@ -67,6 +67,34 @@ It needs more than the default single fork to say anything: at `-f 1 -i 3` one r
 percent and no better — enough for a change that alters how often the writer waits for the selector, not for one that
 shaves instructions off the write path.
 
+## The two-host latency benchmark
+
+The `busypoll` package is not JMH and runs betty only. It measures round trips over a real network between two Linux
+hosts, 32 connections with one message in flight each by default, for three ways a server's IO threads can wait:
+
+| Mode | Select strategy |
+|---|---|
+| `SPIN` | `IdleStrategySelectStrategy` with `BusySpinIdleStrategy` |
+| `WAKEUP` | `WakeupSelectStrategy` |
+| `BUSY_POLL` | `BusyPollSelectStrategy` (Linux 6.9+) |
+
+and three balancers: `DEFAULT`, `NAPI_ID` and `NAPI_ID_PINNING`, the one that pins the IO threads by itself. `CONFIGS`
+lists the combinations to compare. This and the hosts, cores and rates are variables at the top of `run.sh`, which runs
+from the client host. Each line of the result also says where every IO thread ran and which queues it served.
+
+`LOCAL_PORTS` fixes the client's ports. The server's network card picks the queue of a connection from them, so fixed
+ports give every run the same spread. Read the last column to see whether it is even.
+
+```bash
+./mvnw -pl benchmarks -am package -DskipTests
+sudo benchmarks/busy-poll/host-setup.sh apply <nic> <irq cores>    # optional, on both hosts, undone by: restore
+SERVER_SSH=<host> SERVER_ADDRESS=<address> benchmarks/busy-poll/run.sh
+```
+
+**Check the network before believing a difference.** Between the two hosts first used, the path added delays in steps of
+25 to 30 µs, so 2 µs of extra work in the server could move the median by 28 µs. Percentiles that cluster at regular
+distances are the sign of it. Compare the modes over loopback too, where only the software differs.
+
 ## Measuring `orderedWrites`
 
 `BettyClient` answers reads from the IO thread, so `IOSettings.orderedWrites` decides whether each answer is a socket
@@ -83,7 +111,7 @@ the error bars on throughput, where 1024 messages leave in about two socket writ
 
 ## Core affinity
 
-The JMH thread and betty's IO thread are pinned with OpenHFT `Affinity` to cores derived from
+The JMH thread and betty's IO thread are pinned to cores derived from
 `availableProcessors()`, so **results depend on the machine's core count and hyper-threading layout** and two
 machines are not comparable. Aeron overrides this and runs unpinned: pinning the JMH thread destroys its
 throughput, and why is not understood.

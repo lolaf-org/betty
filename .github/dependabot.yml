@@ -25,7 +25,6 @@ updates:
           - "io.netty:*"
           - "org.eclipse.jetty:*"
           - "org.apache.mina:*"
-          - "net.openhft:*"
 
     # slf4j is held at 2.0.x deliberately.
     ignore:

@@ -16,7 +16,6 @@
 package org.lolaf.betty.benchmarks;
 
 import lombok.extern.slf4j.Slf4j;
-import net.openhft.affinity.Affinity;
 import org.lolaf.betty.api.Client;
 import org.lolaf.betty.api.ClientBuilder;
 import org.lolaf.betty.api.io.IOSession;
@@ -86,7 +85,7 @@ public class ExternalThreadSendBenchmark {
 
     @Setup
     public void setup() {
-        Affinity.setAffinity(AbstractClientBenchmark.JMH_CORE_AFFINITY);
+        CorePinning.pinCurrentThreadTo(AbstractClientBenchmark.JMH_CORE_AFFINITY);
         System.gc();
         sink = new SinkServer();
         sink.start();
@@ -155,7 +154,7 @@ public class ExternalThreadSendBenchmark {
 
         private PinnedIOThread(Runnable target) {
             super(() -> {
-                Affinity.setAffinity(AbstractClientBenchmark.IO_THREAD_CORE_AFFINITY);
+                CorePinning.pinCurrentThreadTo(AbstractClientBenchmark.IO_THREAD_CORE_AFFINITY);
                 target.run();
             });
         }

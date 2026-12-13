@@ -25,7 +25,7 @@ import org.lolaf.betty.benchmarks.impl.ClientSelectorSettings;
 import org.lolaf.betty.benchmarks.impl.ClientSettings;
 import io.netty.util.internal.shaded.org.jctools.queues.MessagePassingQueue;
 import lombok.extern.slf4j.Slf4j;
-import net.openhft.affinity.Affinity;
+import org.lolaf.betty.benchmarks.CorePinning;
 import org.agrona.CloseHelper;
 import org.agrona.DirectBuffer;
 import org.agrona.collections.Long2ObjectHashMap;
@@ -96,13 +96,13 @@ public class AeronClient extends AbstractClientBenchmark {
                 .receiverThreadFactory(r -> new Thread(() -> {
                     int nextCore = ioCoreAffinityStart.getAndDecrement();
                     log.info("Setting receiver IO core affinity to core " + nextCore);
-                    Affinity.setAffinity(nextCore);
+                    CorePinning.pinCurrentThreadTo(nextCore);
                     r.run();
                 }))
                 .senderThreadFactory(r -> new Thread(() -> {
                     int nextCore = ioCoreAffinityStart.getAndDecrement();
                     log.info("Setting sender IO core affinity to core " + nextCore);
-                    Affinity.setAffinity(nextCore);
+                    CorePinning.pinCurrentThreadTo(nextCore);
                     r.run();
                 }))
                 .enableExperimentalFeatures(true);
