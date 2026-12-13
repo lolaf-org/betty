@@ -34,7 +34,9 @@ the one given to `onFailedSSLHandshake`. Up to version 0.9.6 the exception was o
 rest of the setup.
 
 **A client does not check the server's host name by default.** The JDK only does it for HTTPS connections of its own, so a
-client accepts any certificate its trust store accepts, whoever it was issued to. The client above turns the check on.
+client accepts any certificate its trust store accepts, whoever it was issued to. The client above turns the check on. It
+compares the certificate with the host given to `connectAddress`: give it the name in the certificate, not an IP address. Betty
+never looks names up in DNS for TLS.
 
 ## Client certificates
 

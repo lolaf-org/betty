@@ -137,6 +137,21 @@ class SSLTest extends AbstractTest {
         }
     }
 
+    @Test
+    void theNameOfAPeerIsNeverLookedUp() {
+        AtomicReference<String> serverNameKnownToTheClient = new AtomicReference<>();
+        setupTestEnvAndWaitForConnections(getTestClientBuilder().toBuilder().SSLSettings(SSLSettings.builder()
+                                .sslContext(getClientSSLContext())
+                                .engineSetupForSecureSession(engine -> serverNameKnownToTheClient.set(engine.getPeerHost()))
+                                .build()).build(),
+                getTestServerBuilder().toBuilder().serverSSLSettings(ServerSSLSettings.builder()
+                        .sslContext(getServerSSLContext()).build()).build());
+
+        InetSocketAddress acceptedPeer = serverClientIOsession.getSocketAddress();
+        assertThat(acceptedPeer.getHostString()).isEqualTo(acceptedPeer.getAddress().getHostAddress());
+        assertThat(serverNameKnownToTheClient.get()).isEqualTo("localhost");
+    }
+
     private static ClientBuilder sslClientBuilder(int port) {
         return getTestClientBuilder(port).toBuilder()
                 .SSLSettings(SSLSettings.builder().sslContext(getClientSSLContext()).build())

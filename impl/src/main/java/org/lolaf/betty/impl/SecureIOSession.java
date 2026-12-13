@@ -106,7 +106,8 @@ class SecureIOSession extends IOSessionImpl {
     }
 
     private SSLEngine getSslEngine(SSLContext sslSettings, boolean clientMode) {
-        SSLEngine sslEngineInstance = sslSettings.createSSLEngine(getSocketAddress().getHostName(), getSocketAddress().getPort());
+        // never getHostName: it looks an accepted peer's name up in DNS, which would block the IO thread
+        SSLEngine sslEngineInstance = sslSettings.createSSLEngine(getSocketAddress().getHostString(), getSocketAddress().getPort());
         sslEngineInstance.setUseClientMode(clientMode);
         return sslEngineInstance;
     }
