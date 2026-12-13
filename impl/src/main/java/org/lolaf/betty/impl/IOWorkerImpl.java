@@ -189,7 +189,7 @@ class IOWorkerImpl implements IOWorker {
         }
     }
 
-    private boolean isLoadMeasured() {
+    boolean isLoadMeasured() {
         return loadEma != null;
     }
 
@@ -513,6 +513,7 @@ class IOWorkerImpl implements IOWorker {
         session.attachToIOWorker(selector, selectStrategy, this::onSessionStopped, this::onIOSessionTasksBufferFull,
                 this::onIOSessionWritesBufferFull, this.ioWorkerThread, this);
         registeredSessions.add(session);
+        session.onIOWorkerStatsEnabled(isCollectingStatistics());
         ioSessionRingBufferStates.put(session, new RingBufferStates());
         computeTrackReceiveTime();
         watchHandshake(session);
@@ -894,8 +895,8 @@ class IOWorkerImpl implements IOWorker {
             ioSettingsForSession = baseBuilder.getIoSettings();
         }
         return sslSetting == null
-                ? new IOSessionImpl(clientSession, socket, baseBuilder, ioSettingsForSession, remoteSessionsFilter, sharedIOBufferPool, ioWorkersGroupSettings)
-                : new SecureIOSession(clientSession, socket, baseBuilder, ioSettingsForSession, remoteSessionsFilter, sharedIOBufferPool, ioWorkersGroupSettings);
+                ? new IOSessionImpl(clientSession, socket, baseBuilder, ioSettingsForSession, remoteSessionsFilter, sharedIOBufferPool)
+                : new SecureIOSession(clientSession, socket, baseBuilder, ioSettingsForSession, remoteSessionsFilter, sharedIOBufferPool);
     }
 
     private void onSessionStopped(IOSession ioSession) {

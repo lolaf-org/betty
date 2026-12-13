@@ -24,7 +24,6 @@ import org.lolaf.betty.api.io.IOBufferPool;
 import org.lolaf.betty.api.io.IOSession;
 import org.lolaf.betty.api.io.IOWorker;
 import org.lolaf.betty.api.settings.IOSettings;
-import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
 import org.lolaf.betty.api.settings.SSLSettings;
 import org.lolaf.betty.api.settings.ServerSSLSettings;
 import org.lolaf.betty.api.ss.SelectStrategy;
@@ -60,9 +59,9 @@ class SecureIOSession extends IOSessionImpl {
     private long handshakeDoneTimeInNanos;
 
     public SecureIOSession(boolean clientSession, SocketChannel socket, BaseBuilder baseBuilder, IOSettings ioSettings, RemoteSessionsFilter remoteSessionsFilter,
-                           IOBufferPool sharedIOBufferPool, IOWorkersGroupSettings ioWorkersGroupSettings) {
+                           IOBufferPool sharedIOBufferPool) {
         super(clientSession, socket, baseBuilder, ioSettings, remoteSessionsFilter,
-                sharedIOBufferPool, ioWorkersGroupSettings);
+                sharedIOBufferPool);
         if (baseBuilder instanceof ServerBuilder) {
             ServerSSLSettings sslSettings = ((ServerBuilder) baseBuilder).getServerSSLSettings();
             sslEngine = getSslEngine(sslSettings.getSslContext(), false);
@@ -410,12 +409,15 @@ class SecureIOSession extends IOSessionImpl {
             advanceHandshake(localReceiveTimeInNanos);
             return;
         }
-        IOStats ioStats = getActiveIOStats();
-        long localReadStartTime = ioStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_READ);
+        super.onOperationReadInternal(localReceiveTimeInNanos);
+    }
+
+    @Override
+    void processRead(long localReceiveTimeInNanos, long localReadStartTime) throws IOException {
         ByteBuffer readBuffer = getReadBuffer();
         int readenBytes = super.readFromSocket(readBuffer);
         readBuffer.flip();
-        unwrapReadBuffer(readBuffer, readenBytes, localReceiveTimeInNanos, ioStats, localReadStartTime);
+        unwrapReadBuffer(readBuffer, readenBytes, localReceiveTimeInNanos, getActiveIOStats(), localReadStartTime);
     }
 
     /**
