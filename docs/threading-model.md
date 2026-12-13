@@ -68,6 +68,10 @@ send the answer from there.
 That queue has 32 places (`tasksRingBufferSize`), shared with tasks. **When it is full, the sending thread waits for a free
 place.** Make it larger when threads of yours send in bursts, and the [buffer pool](buffers.md#sizing-the-pool) with it.
 
+**Two IO threads that send to each other's sessions can freeze for good**: if both queues are full, each thread waits for the
+other. A proxy that forwards messages between two sessions is the typical case. Serve both sessions from the same IO thread, or
+forward from a thread of your own. A larger queue only makes the freeze less likely.
+
 When a single thread sends on a session, `multiThreadedWriteAPICalls(false)` gives it a faster queue. Two threads sending
 with that setting corrupt it, and the IO thread counts as one when your listener answers from `onRead`.
 

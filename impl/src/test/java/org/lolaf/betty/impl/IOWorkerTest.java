@@ -18,6 +18,7 @@ package org.lolaf.betty.impl;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.lolaf.betty.api.ClientBuilder;
 import org.lolaf.betty.api.io.IOEventsListener;
 import org.lolaf.betty.api.io.IOSession;
@@ -43,6 +44,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -818,8 +820,8 @@ class IOWorkerTest {
     }
 
     @Test
-    void migratingMoreSessionsThanTheCommandQueueHoldsFromTheirOwnIOThreadRefusesInsteadOfHanging() throws Exception {
-        int migrations = 17;
+    void manySessionsCanBeMigratedAtOnceFromTheirOwnIOThread() throws Exception {
+        int migrations = 50;
         startWorker("crowded-worker");
         IOWorkerImpl target = new IOWorkerImpl("crowded-target", IOWorkersGroupSettings.builder().id("crowded-target").build(),
                 IOWorkersGroupSettings.IOThreadGroup.builder().build()).start();
@@ -849,15 +851,66 @@ class IOWorkerTest {
             writeToPeer("migrate them all");
 
             assertThat(submitted.await(10, TimeUnit.SECONDS)).as("the IO thread did not wait for itself").isTrue();
-            assertThat(futures.get(migrations - 1)).isCompletedExceptionally();
-            CompletableFuture.allOf(futures.subList(0, migrations - 1).toArray(new CompletableFuture[0])).get(10, TimeUnit.SECONDS);
-            assertThat(target.getRegisteredSessionsCount()).isEqualTo(migrations - 1);
+            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).get(10, TimeUnit.SECONDS);
+            assertThat(target.getRegisteredSessionsCount()).isEqualTo(migrations);
         } finally {
             target.stop(Deadline.immediate());
             for (SocketChannel socket : sockets) {
                 close(socket);
             }
         }
+    }
+
+    /**
+     * What a proxy does when many of its connections drop at once.
+     */
+    @Test
+    @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void twoIOThreadsStoppingManySessionsOfEachOtherDoNotWaitForEachOther() throws Exception {
+        int sessionsPerWorker = 50;
+        startWorker("stopping-each-other");
+        IOWorkerImpl otherWorker = new IOWorkerImpl("stopping-each-other-too", IOWorkersGroupSettings.builder().id("stopping-each-other-too").build(),
+                IOWorkersGroupSettings.IOThreadGroup.builder().build()).start();
+        List<SocketChannel> sockets = new ArrayList<>();
+        try {
+            for (IOWorkerImpl ioWorker : List.of(worker, otherWorker)) {
+                for (int i = 0; i < sessionsPerWorker; i++) {
+                    SocketChannel socket = SocketChannel.open(peerListener.getLocalAddress());
+                    sockets.add(socket);
+                    sockets.add(peerListener.accept());
+                    ioWorker.register(true, socket, clientBuilder(new CountingListener()));
+                }
+                await().atMost(Duration.ofSeconds(10)).until(() -> ioWorker.getRegisteredSessionsCount() == sessionsPerWorker);
+            }
+            List<IOSession> sessions = worker.getRegisteredSessions();
+            List<IOSession> otherSessions = otherWorker.getRegisteredSessions();
+            CyclicBarrier bothInACallback = new CyclicBarrier(2);
+
+            sessions.get(0).processTask(() -> stopAll(otherSessions, bothInACallback));
+            otherSessions.get(0).processTask(() -> stopAll(sessions, bothInACallback));
+
+            for (IOSession session : sessions) {
+                assertThat(session.whenDisconnected().toCompletableFuture()).succeedsWithin(Duration.ofSeconds(10));
+            }
+            for (IOSession session : otherSessions) {
+                assertThat(session.whenDisconnected().toCompletableFuture()).succeedsWithin(Duration.ofSeconds(10));
+            }
+        } finally {
+            worker.stop(Deadline.immediate());
+            otherWorker.stop(Deadline.immediate());
+            for (SocketChannel socket : sockets) {
+                close(socket);
+            }
+        }
+    }
+
+    private static void stopAll(List<IOSession> sessions, CyclicBarrier bothInACallback) {
+        try {
+            bothInACallback.await(10, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+        sessions.forEach(session -> session.stop(Deadline.immediate()));
     }
 
     @Test

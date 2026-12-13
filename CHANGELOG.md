@@ -50,6 +50,8 @@ matching `[x.y.z]:` link definition at the foot of the file.
 - **`IOWorkerStats` were collected only once**, unless the group used `MinIOThreadLoadSessionLoadBalancer`. They also had no
   read time for TLS sessions, and no time at all for a session whose `onConnected` turned them on.
 - **An exception thrown by your `IOWorkerStats` stopped them for good**, and the load measurement with them. It is now logged.
+- **Two IO threads could freeze for good, with all their sessions**, when each stopped, moved or handed over many sessions of
+  the other at once, as a proxy does when many of its connections drop.
 - **A session stopped while rebalancing moved it could stay in memory** and go on counting as a session of its IO thread.
 - **A session could go silent, its connection left open**, when several sessions left the same IO thread at the same moment.
 - **`IOStats.onSocketRead` and `onSocketWrite` received zero as start time**, unless `IOWorkerStats` were on.
