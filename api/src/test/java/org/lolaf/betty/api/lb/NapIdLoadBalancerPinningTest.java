@@ -192,6 +192,17 @@ class NapIdLoadBalancerPinningTest {
     }
 
     @Test
+    void ignoresTheLostQueueOfASilentSession() throws IOException {
+        IOWorker worker = worker("w0");
+        int lostNapiId = nextNapiId.getAndIncrement();
+        connect(lostNapiId, worker);
+        connect(queueServedBy(4), worker);
+
+        assertThat(lb.selectCpus(new IOWorker[]{worker})).containsOnly(Map.entry(worker, 4));
+        assertThat(warnings()).isEmpty();
+    }
+
+    @Test
     void pinsEveryWorkerOfTwoGroupsOnDifferentNetworkCards() throws IOException {
         IOWorker[] first = {worker("first-0"), worker("first-1")};
         IOWorker[] second = {worker("second-0"), worker("second-1")};

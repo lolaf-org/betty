@@ -19,6 +19,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.lolaf.ringos.clib.CLibrary;
 
 import java.util.BitSet;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 /**
@@ -30,6 +31,7 @@ class IOThreadPinning {
 
     private final Supplier<CLibrary> cLibrarySupplier;
     private BitSet cpusBeforePinning;
+    private Integer refusedCpu;
 
     /**
      * @param cLibrarySupplier only called by the first pinning, so that an application that never pins loads no native code
@@ -37,28 +39,48 @@ class IOThreadPinning {
     IOThreadPinning(Supplier<CLibrary> cLibrarySupplier) {
         this.cLibrarySupplier = cLibrarySupplier;
         this.cpusBeforePinning = null;
+        this.refusedCpu = null;
     }
 
     /**
+     * Gives the thread the CPUs it had before when the new one is refused: it must not stay on one that may now be
+     * another worker's. Asking again for a refused CPU only warns the first time.
+     *
      * @param cpu the CPU to run on, or null to get back the CPUs the thread had before it was first pinned
+     * @return false if it was refused
      */
-    void pinTo(Integer cpu) {
+    boolean pinTo(Integer cpu) {
         CLibrary cLibrary = cLibrarySupplier.get();
         String threadName = Thread.currentThread().getName();
         if (cpusBeforePinning == null) {
             BitSet currentCpus = cLibrary.getThreadAffinity();
             if (currentCpus.isEmpty()) {
-                log.warn("IO thread {} cannot be pinned to CPU {}: this platform does not support it", threadName, cpu);
-                return;
+                if (isNewRefusal(cpu)) {
+                    log.warn("IO thread {} cannot be pinned to CPU {}: this platform does not support it", threadName, cpu);
+                }
+                return false;
             }
             cpusBeforePinning = currentCpus;
         }
         int errno = cpu == null ? cLibrary.setThreadAffinity(cpusBeforePinning) : cLibrary.setThreadAffinity(cpu.intValue());
         Object cpus = cpu == null ? cpusBeforePinning : cpu;
         if (errno == 0) {
+            refusedCpu = null;
             log.info("IO thread {} now runs on CPU(s) {}", threadName, cpus);
-        } else {
+            return true;
+        }
+        if (cpu == null || isNewRefusal(cpu)) {
             log.warn("IO thread {} cannot be moved to CPU(s) {}, errno {}: is it allowed to this process?", threadName, cpus, errno);
         }
+        if (cpu != null) {
+            cLibrary.setThreadAffinity(cpusBeforePinning);
+        }
+        return false;
+    }
+
+    private boolean isNewRefusal(Integer cpu) {
+        boolean newRefusal = !Objects.equals(cpu, refusedCpu);
+        refusedCpu = cpu;
+        return newRefusal;
     }
 }

@@ -84,6 +84,32 @@ class IOThreadPinningTest {
     }
 
     @Test
+    void leavesItsCpuWhenTheNextOneIsRefused() {
+        when(cLibrary.getThreadAffinity()).thenReturn(cpus(0, 1, 2));
+        when(cLibrary.setThreadAffinity(9)).thenReturn(CLibrary.EINVAL);
+
+        assertThat(pinning.pinTo(2)).isTrue();
+        assertThat(pinning.pinTo(9)).isFalse();
+
+        InOrder calls = inOrder(cLibrary);
+        calls.verify(cLibrary).setThreadAffinity(2);
+        calls.verify(cLibrary).setThreadAffinity(9);
+        calls.verify(cLibrary).setThreadAffinity(cpus(0, 1, 2));
+    }
+
+    @Test
+    void warnsOnceAboutACpuRefusedAgain() {
+        when(cLibrary.getThreadAffinity()).thenReturn(cpus(0, 1));
+        when(cLibrary.setThreadAffinity(9)).thenReturn(CLibrary.EINVAL, CLibrary.EINVAL, 0);
+
+        assertThat(pinning.pinTo(9)).isFalse();
+        assertThat(pinning.pinTo(9)).isFalse();
+        assertThat(logger.getAllLoggingEvents()).hasSize(1);
+
+        assertThat(pinning.pinTo(9)).isTrue();
+    }
+
+    @Test
     void warnsWhenThePlatformHasNoAffinity() {
         when(cLibrary.getThreadAffinity()).thenReturn(new BitSet());
 

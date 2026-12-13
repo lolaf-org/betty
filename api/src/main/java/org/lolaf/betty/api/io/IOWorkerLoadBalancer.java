@@ -98,7 +98,8 @@ public interface IOWorkerLoadBalancer {
     }
 
     /**
-     * Picks the CPU each worker's IO thread should run on, called after the moves of every rebalance pass.
+     * Picks the CPU each worker's IO thread should run on, called after the moves of every rebalance pass, even without
+     * any session.
      *
      * @param ioWorkers all workers in the group, in start order
      * @return the CPU of each worker to pin, by its Linux number; a worker left out gets back the CPUs it started with

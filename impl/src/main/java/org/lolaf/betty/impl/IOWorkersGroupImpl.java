@@ -122,15 +122,10 @@ class IOWorkersGroupImpl implements IOWorkersGroup {
 
     private void runRebalance() {
         try {
-            int total = 0;
-            for (IOWorker w : ioWorkers) {
-                total += w.getRegisteredSessionsCount();
-            }
-            if (total == 0) {
-                return;
-            }
             IOWorkerLoadBalancer lb = ioWorkersGroupSettings.getIoWorkerLoadBalancer();
-            executeMoves(lb.rebalance(ioWorkers));
+            if (hasSessions()) {
+                executeMoves(lb.rebalance(ioWorkers));
+            }
             if (lb.pinsIOWorkers()) {
                 Map<IOWorker, Integer> cpus = lb.selectCpus(ioWorkers);
                 for (IOWorkerImpl ioWorker : ioWorkers) {
@@ -140,6 +135,10 @@ class IOWorkersGroupImpl implements IOWorkersGroup {
         } catch (Throwable t) {
             log.error("Rebalance pass failed for group {}", ioWorkersGroupSettings.getId(), t);
         }
+    }
+
+    private boolean hasSessions() {
+        return Arrays.stream(ioWorkers).anyMatch(ioWorker -> ioWorker.getRegisteredSessionsCount() > 0);
     }
 
     private void executeMoves(List<IOWorkerLoadBalancer.SessionMove> moves) {

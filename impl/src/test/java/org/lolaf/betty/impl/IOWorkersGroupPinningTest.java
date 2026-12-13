@@ -28,6 +28,8 @@ import org.lolaf.betty.api.io.IOWorkersGroup;
 import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
 import org.lolaf.betty.api.ss.WakeupSelectStrategy;
 import org.lolaf.ringos.clib.CLibraryApi;
+import org.mockito.MockedConstruction;
+import org.mockito.Mockito;
 
 import java.io.IOException;
 import java.net.Socket;
@@ -42,6 +44,7 @@ import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.Mockito.*;
 
 @EnabledOnOs(OS.LINUX)
 @Isolated("a warning is missed while another class is still starting SLF4J")
@@ -51,7 +54,8 @@ class IOWorkersGroupPinningTest extends AbstractTest {
 
     private final PinningLoadBalancer loadBalancer = new PinningLoadBalancer();
     private final AffinityRecorder affinity = new AffinityRecorder();
-    private void startServer(Duration rebalanceInterval) {
+
+    private IOWorkersGroup startServer(Duration rebalanceInterval) {
         IOWorkersGroup group = IOWorkersGroupSettings.builder()
                 .id("pinning")
                 .ioWorkerLoadBalancer(loadBalancer)
@@ -61,6 +65,7 @@ class IOWorkersGroupPinningTest extends AbstractTest {
                 .build()
                 .newInstance();
         server = getTestServerBuilder().toBuilder().ioWorkersGroup(group).build().newInstance().start();
+        return group;
     }
 
     @Test
@@ -81,6 +86,36 @@ class IOWorkersGroupPinningTest extends AbstractTest {
             await().until(() -> affinity.cpus, cpusOfTestThread::equals);
         }
         assertThat(CLibraryApi.get().getThreadAffinity()).isEqualTo(cpusOfTestThread);
+    }
+
+    @Test
+    void givesTheCpusBackOnceTheLastSessionIsClosed() throws IOException {
+        BitSet cpusOfTestThread = CLibraryApi.get().getThreadAffinity();
+        loadBalancer.cpu = cpusOfTestThread.length() - 1;
+        IOWorkersGroup group = startServer(REBALANCE_INTERVAL);
+
+        try (Socket ignored = new Socket("localhost", port)) {
+            await().until(() -> affinity.cpus != null && affinity.cpus.cardinality() == 1);
+        }
+        await().until(() -> group.getIOWorkers().get(0).getRegisteredSessionsCount() == 0);
+        loadBalancer.cpu = null;
+
+        await().until(() -> affinity.cpus, cpusOfTestThread::equals);
+    }
+
+    @Test
+    void asksAgainForARefusedCpuUntilItIsGiven() throws IOException {
+        loadBalancer.cpu = 1;
+        try (MockedConstruction<IOThreadPinning> pinnings = mockConstruction(IOThreadPinning.class,
+                (pinning, context) -> when(pinning.pinTo(1)).thenReturn(false, false, true))) {
+            startServer(REBALANCE_INTERVAL);
+
+            try (Socket ignored = new Socket("localhost", port)) {
+                IOThreadPinning pinning = pinnings.constructed().get(0);
+                verify(pinning, timeout(10_000).times(3)).pinTo(1);
+                verify(pinning, Mockito.after(10 * REBALANCE_INTERVAL.toMillis()).times(3)).pinTo(1);
+            }
+        }
     }
 
     @Test

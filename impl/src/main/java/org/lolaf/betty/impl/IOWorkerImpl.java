@@ -48,6 +48,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 @Slf4j
@@ -88,6 +89,7 @@ class IOWorkerImpl implements IOWorker {
     // only ever used under the pendingCommands lock, so by one thread at a time
     private final RetryStrategy commandsRetryStrategy;
     private final IOThreadPinning ioThreadPinning;
+    private final AtomicReference<Integer> requestedCpu;
     @Getter
     private Selector selector;
     private Selector optimizedSelector;
@@ -101,8 +103,6 @@ class IOWorkerImpl implements IOWorker {
     private volatile boolean hasPendingCommands;
     private volatile boolean commandsClosed;
     private Runnable selectorWakeupIfNeeded;
-    // only ever used by the group's rebalancer thread
-    private Integer requestedCpu;
 
     IOWorkerImpl(String name, IOWorkersGroupSettings ioWorkersGroupSettings, IOWorkersGroupSettings.IOThreadGroup threadGroup) {
         this(name, ioWorkersGroupSettings, threadGroup, PENDING_COMMANDS_CAPACITY);
@@ -128,6 +128,7 @@ class IOWorkerImpl implements IOWorker {
         this.pendingCommands = RingBufferFactory.build(RingBufferFactory.AccessType.SINGLE_CONSUMER_MULTI_PRODUCER, PENDING_COMMANDS_CAPACITY, IOWorkerCommand::new);
         this.commandsRetryStrategy = RetryStrategy.idlingWhile(new BackoffIdleStrategy(), () -> !commandsClosed);
         this.ioThreadPinning = new IOThreadPinning(CLibraryApi::get);
+        this.requestedCpu = new AtomicReference<>();
         ioWorkerThread = threadGroup.getThreadFactory().newThread(this::runLoop);
         ioWorkerThread.setName(this.name);
         ioWorkerThread.setDaemon(true);
@@ -335,13 +336,19 @@ class IOWorkerImpl implements IOWorker {
     }
 
     /**
-     * Has the IO thread move itself to a CPU, unless that is what was last asked.
+     * Has the IO thread move itself to a CPU, unless that is what was last asked and it was not refused.
      *
      * @param cpu the CPU to run on, or null for the CPUs the thread started with
      */
     void requestCpu(Integer cpu) {
-        if (!Objects.equals(cpu, requestedCpu) && submitPinning(cpu)) {
-            requestedCpu = cpu;
+        Integer previousCpu = requestedCpu.get();
+        if (Objects.equals(cpu, previousCpu)) {
+            return;
+        }
+        // before submitting: the IO thread clears it when the CPU is refused
+        requestedCpu.set(cpu);
+        if (!submitPinning(cpu)) {
+            requestedCpu.set(previousCpu);
         }
     }
 
@@ -409,7 +416,9 @@ class IOWorkerImpl implements IOWorker {
                     handleDisconnect(cmd);
                     break;
                 case PIN:
-                    ioThreadPinning.pinTo(cmd.cpu);
+                    if (!ioThreadPinning.pinTo(cmd.cpu)) {
+                        requestedCpu.compareAndSet(cmd.cpu, null);
+                    }
                     break;
                 default:
                     throw new IllegalStateException("Unhandled command " + cmd.type);

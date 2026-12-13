@@ -94,16 +94,13 @@ final class RxQueueCpus {
     }
 
     private OptionalInt cpuOf(IOWorker worker, Set<Integer> napiIds) {
-        Set<Integer> cpus = new TreeSet<>();
-        for (int napiId : napiIds) {
-            OptionalInt cpu = cpuOfNapiId.apply(napiId);
-            if (cpu.isEmpty()) {
-                warnOnce("The CPU taking the interrupts of the RX queue with NAPI ID " + napiId + " cannot be found: leaving "
-                        + worker.getName() + " unpinned. It needs Linux 6.8, a driver that reports the queue's interrupt, "
-                        + "and an interrupt delivered to a single CPU");
-                return cpu;
-            }
-            cpus.add(cpu.getAsInt());
+        // a silent session keeps the NAPI ID of a queue that may be gone, after a reset of the network card for example
+        Set<Integer> cpus = napiIds.stream().map(cpuOfNapiId::apply).flatMapToInt(OptionalInt::stream).boxed()
+                .collect(Collectors.toCollection(TreeSet::new));
+        if (cpus.isEmpty()) {
+            warnOnce("The CPU taking the interrupts of the RX queue with NAPI ID " + napiIds + " cannot be found: leaving "
+                    + worker.getName() + " unpinned. It needs Linux 6.8, a driver that reports the queue's interrupt, "
+                    + "and an interrupt delivered to a single CPU");
         }
         if (cpus.size() > 1) {
             warnOnce(worker.getName() + " serves RX queues whose interrupts are taken by several CPUs, " + cpus
