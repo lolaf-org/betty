@@ -11,6 +11,8 @@ matching `[x.y.z]:` link definition at the foot of the file.
 
 ## [Unreleased]
 
+## [0.9.7] - 2026-12-13
+
 ### Added
 
 - **`BusyPollSelectStrategy`, an experimental select strategy for the lowest latency over a real network.** The IO thread
@@ -246,6 +248,7 @@ depends on [ringos](https://github.com/lolaf-org/ringos) and SLF4J and nothing e
   not time an operation returns a constant and no clock call is made for it, so measurement is genuinely free when it
   is off. A receive timestamp is handed to `onRead` under its own setting.
 
+[0.9.7]: https://github.com/lolaf-org/betty/releases/tag/v0.9.7
 [0.9.6]: https://github.com/lolaf-org/betty/releases/tag/v0.9.6
 [0.9.5]: https://github.com/lolaf-org/betty/releases/tag/v0.9.5
 [0.9.4]: https://github.com/lolaf-org/betty/releases/tag/v0.9.4
