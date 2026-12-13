@@ -11,6 +11,14 @@ matching `[x.y.z]:` link definition at the foot of the file.
 
 ## [Unreleased]
 
+### Added
+
+- **`BusyPollSelectStrategy`, an experimental select strategy for the lowest latency over a real network.** The IO thread
+  fetches packets from the network card itself instead of waiting for its interrupt. It holds a core under traffic, as
+  busy spinning does, and gives it back when the traffic stops. Use it with `NapIdLoadBalancer` and one IO thread per RX
+  queue. It needs Linux 6.9 and `--add-opens java.base/sun.nio.ch=ALL-UNNAMED`; without them it logs a warning and waits
+  normally.
+
 ### Changed
 
 - **The `-XX:AutoBoxCacheMax` warning now says what to set it to.** It explains the cost, garbage made on the IO

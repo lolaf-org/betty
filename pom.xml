@@ -29,7 +29,7 @@
         <copyright.year>2024-2026</copyright.year>
         <maven.compiler.release>11</maven.compiler.release>
 
-        <ringos.version>0.9.3</ringos.version>
+        <ringos.version>0.9.4</ringos.version>
 
         <surefire.argLine.project>
             -XX:ContendedPaddingWidth=64

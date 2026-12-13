@@ -17,7 +17,8 @@
  * How an IO thread waits for its selector, which is the single biggest latency-versus-CPU choice in betty.
  * <p>
  * {@link org.lolaf.betty.api.ss.WakeupSelectStrategy} blocks and gives the core back, paying a wakeup syscall for
- * every cross-thread write; {@link org.lolaf.betty.api.ss.IdleStrategySelectStrategy} polls and pays a core.
+ * every cross-thread write; {@link org.lolaf.betty.api.ss.IdleStrategySelectStrategy} polls and pays a core;
+ * {@link org.lolaf.betty.api.ss.BusyPollSelectStrategy} blocks too, but has the kernel poll the network card first.
  * A strategy belongs to an {@code IOWorkersGroupSettings.IOThreadGroup} rather than to a whole group, so one
  * client or server can spend a core on the thread group carrying the sessions that matter and block on the rest.
  * {@code WakeupSelectStrategy} with a 10 ms timeout is what a thread group gets when none is set.
