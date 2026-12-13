@@ -32,6 +32,7 @@ import org.lolaf.betty.api.settings.SSLSettings;
 import org.lolaf.betty.api.settings.ServerSSLSettings;
 import org.mockito.ArgumentCaptor;
 
+import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
@@ -52,6 +53,7 @@ import static org.mockito.Mockito.*;
 public abstract class AbstractTest {
 
     private static final Duration DEFAULT_AWAIT_TIMEOUT = Duration.ofSeconds(30);
+    private static final char[] STORES_PASSWORD = "password".toCharArray();
     IOEventsListener serverIoEventsListener;
     IOEventsListener clientIoEventsListener;
     Server server;
@@ -92,36 +94,40 @@ public abstract class AbstractTest {
         return createSSLContext("clientkeystore.p12", "clienttruststore.jks");
     }
 
+    static SSLContext getClientSSLContextWithoutCertificate() {
+        return createSSLContext(null, "clienttruststore.jks");
+    }
+
     static SSLContext getServerSSLContext() {
         return createSSLContext("serverkeystore.p12", "servertruststore.jks");
     }
 
-    private static SSLContext createSSLContext(String keyStoreName, String trustStorename) {
+    private static SSLContext createSSLContext(String keyStoreName, String trustStoreName) {
         try {
-            char[] passphrase = "password".toCharArray();
             SSLContext ctx = SSLContext.getInstance("TLSv1.3");
-            KeyStore ks = KeyStore.getInstance("PKCS12");
-            InputStream in = ServerImplTest.class.getClassLoader().getResourceAsStream(keyStoreName);
-            if (in == null) {
-                throw new IllegalStateException("Cannot find " + keyStoreName);
-            }
-            ks.load(in, passphrase);
-            in.close();
-
-            KeyStore ts = KeyStore.getInstance("JKS");
-            in = ServerImplTest.class.getClassLoader().getResourceAsStream(trustStorename);
-            if (in == null) {
-                throw new IllegalStateException("Cannot find " + keyStoreName);
-            }
-            ts.load(in, passphrase);
-            KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-            kmf.init(ks, passphrase);
             TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-            tmf.init(ts);
-            ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), new SecureRandom());
+            tmf.init(loadKeyStore("JKS", trustStoreName));
+            ctx.init(keyStoreName == null ? null : keyManagers(keyStoreName), tmf.getTrustManagers(), new SecureRandom());
             return ctx;
         } catch (Exception ex) {
             throw new IllegalStateException(ex);
+        }
+    }
+
+    private static KeyManager[] keyManagers(String keyStoreName) throws Exception {
+        KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        kmf.init(loadKeyStore("PKCS12", keyStoreName), STORES_PASSWORD);
+        return kmf.getKeyManagers();
+    }
+
+    private static KeyStore loadKeyStore(String type, String name) throws Exception {
+        try (InputStream in = AbstractTest.class.getClassLoader().getResourceAsStream(name)) {
+            if (in == null) {
+                throw new IllegalStateException("Cannot find " + name);
+            }
+            KeyStore keyStore = KeyStore.getInstance(type);
+            keyStore.load(in, STORES_PASSWORD);
+            return keyStore;
         }
     }
 

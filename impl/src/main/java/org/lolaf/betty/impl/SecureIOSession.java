@@ -65,8 +65,7 @@ class SecureIOSession extends IOSessionImpl {
         if (baseBuilder instanceof ServerBuilder) {
             ServerSSLSettings sslSettings = ((ServerBuilder) baseBuilder).getServerSSLSettings();
             sslEngine = getSslEngine(sslSettings.getSslContext(), false);
-            sslEngine.setNeedClientAuth(sslSettings.isNeedClientAuth());
-            sslEngine.setWantClientAuth(sslSettings.isWantClientAuth());
+            setupClientAuth(sslSettings);
             handshakeTimeout = sslSettings.getHandshakeTimeout();
             callListenerForEngineSetup(sslSettings);
         } else {
@@ -84,6 +83,15 @@ class SecureIOSession extends IOSessionImpl {
                 : ByteBuffer.allocate(sslEngine.getSession().getPacketBufferSize());
         decodingReadBuffer = new ByteBuffer[]{readBuffer};
         maxDecodedBufferSize = Math.max(getMaxReadBufferSize(), readBuffer.capacity());
+    }
+
+    private void setupClientAuth(ServerSSLSettings sslSettings) {
+        // the engine keeps a single mode, so calling the second setter would undo the first
+        if (sslSettings.isNeedClientAuth()) {
+            sslEngine.setNeedClientAuth(true);
+        } else {
+            sslEngine.setWantClientAuth(sslSettings.isWantClientAuth());
+        }
     }
 
     private void callListenerForEngineSetup(SSLSettings sslSettings) {

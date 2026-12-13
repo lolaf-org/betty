@@ -199,6 +199,48 @@ class SSLTest extends AbstractTest {
     }
 
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void needClientAuthRefusesAClientWithoutACertificate(boolean wantClientAuth) {
+        setupTestEnv(clientBuilderWithoutCertificate(), serverBuilderWithClientAuth(true, wantClientAuth));
+
+        server.start();
+        client.start();
+
+        verify(serverIoEventsListener, timeout(10_000).atLeastOnce()).onFailedSSLHandshake(any(), any());
+        verify(serverIoEventsListener, never()).onConnected(any());
+    }
+
+    @Test
+    void needClientAuthAloneAsksTheClientForItsCertificate() {
+        setupTestEnvAndWaitForConnections(sslClientBuilder(port), serverBuilderWithClientAuth(true, false));
+
+        verify(serverIoEventsListener).onSSLHandshake(eq(serverClientIOsession),
+                assetRemoteCertificate("CN=testclient, OU=test, O=test, L=test, ST=test, C=CH"));
+    }
+
+    @Test
+    void wantClientAuthAcceptsAClientWithoutACertificate() {
+        setupTestEnvAndWaitForConnections(clientBuilderWithoutCertificate(), serverBuilderWithClientAuth(false, true));
+
+        verify(serverIoEventsListener).onSSLHandshake(eq(serverClientIOsession), isNull());
+    }
+
+    private ClientBuilder clientBuilderWithoutCertificate() {
+        return getTestClientBuilder().toBuilder()
+                .SSLSettings(SSLSettings.builder().sslContext(getClientSSLContextWithoutCertificate()).build())
+                .build();
+    }
+
+    private ServerBuilder serverBuilderWithClientAuth(boolean need, boolean want) {
+        return getTestServerBuilder().toBuilder()
+                .serverSSLSettings(ServerSSLSettings.builder()
+                        .needClientAuth(need)
+                        .wantClientAuth(want)
+                        .sslContext(getServerSSLContext()).build())
+                .build();
+    }
+
     @Test
     void testConnectionWithFailedSSLHandshake() throws Exception {
         setupTestEnv(getTestClientBuilder().toBuilder().SSLSettings(SSLSettings.builder()
