@@ -250,6 +250,22 @@ class ServerImplTest extends AbstractTest {
 
     @ParameterizedTest
     @MethodSource("getTestParams")
+    void ioStatsReceiveTheTimeTakenBeforeEachSocketOperation(ClientBuilder clientBuilder, ServerBuilder serverBuilder) {
+        long startTime = 42L;
+        IOStats stats = mock(IOStats.class);
+        when(stats.enabledByDefault()).thenReturn(true);
+        when(stats.getTimeInNanos(any())).thenReturn(startTime);
+        testConnect(clientBuilder.toBuilder().ioStatsProvider(s -> stats).build(),
+                serverBuilder.toBuilder().ioStatsProvider(s -> stats).build());
+
+        clientIOsession.send(new byte[16]);
+
+        verify(stats, timeout(5_000)).onSocketWrite(eq(clientIOsession), anyInt(), eq(startTime));
+        verify(stats, timeout(5_000)).onSocketRead(eq(serverClientIOsession), anyInt(), eq(startTime));
+    }
+
+    @ParameterizedTest
+    @MethodSource("getTestParams")
     void testIOStats(ClientBuilder clientBuilder, ServerBuilder serverBuilder) {
         IOStats serverStats = mock(IOStats.class);
         IOStats clientStats = mock(IOStats.class);

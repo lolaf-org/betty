@@ -18,8 +18,10 @@ package org.lolaf.betty.impl;
 import org.lolaf.ringos.Deadline;
 import org.lolaf.betty.api.ServerBuilder;
 import org.lolaf.betty.api.ClientBuilder;
+import org.lolaf.betty.api.io.IOEventsListener;
 import org.lolaf.betty.api.io.IOSession;
 import org.lolaf.betty.api.io.IOWorker;
+import org.lolaf.betty.api.io.IOWorkersGroup;
 import org.lolaf.betty.api.settings.IOSettings;
 import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
 import org.lolaf.betty.api.settings.SSLSettings;
@@ -136,6 +138,46 @@ class SSLTest extends AbstractTest {
         }
     }
 
+    @Test
+    void aSilentPeerIsTimedOutByTheWorkerItsSessionMovedTo() throws Exception {
+        int port = TestPorts.findFree();
+        IOWorkersGroup group = IOWorkersGroupSettings.builder().id("tls-moved")
+                .ioWorkerLoadBalancer((channel, ioWorkers) -> ioWorkers[0])
+                .clearIoThreadGroups()
+                .ioThreadGroup(IOWorkersGroupSettings.IOThreadGroup.builder().ioThreadCount(2).build())
+                .build().newInstance();
+        setupTestEnv(sslClientBuilder(port), getTestServerBuilder(port).toBuilder()
+                .serverSSLSettings(ServerSSLSettings.builder().sslContext(getServerSSLContext()).handshakeTimeout(Duration.ofSeconds(1)).build())
+                .ioWorkersGroup(group)
+                .build());
+        server.start();
+
+        try (SocketChannel ignored = SocketChannel.open(new InetSocketAddress("localhost", port))) {
+            IOWorker first = group.getIOWorkers().get(0);
+            IOWorker second = group.getIOWorkers().get(1);
+            await().until(() -> first.getRegisteredSessionsCount() == 1);
+            first.migrateIOSession(first.getRegisteredSessions().get(0), second).get();
+
+            verify(serverIoEventsListener, timeout(5_000)).onFailedSSLHandshake(any(), any());
+            await().until(() -> second.getRegisteredSessionsCount() == 0);
+        }
+    }
+
+    @Test
+    void theNameOfAPeerIsNeverLookedUp() {
+        AtomicReference<String> serverNameKnownToTheClient = new AtomicReference<>();
+        setupTestEnvAndWaitForConnections(getTestClientBuilder().toBuilder().SSLSettings(SSLSettings.builder()
+                                .sslContext(getClientSSLContext())
+                                .engineSetupForSecureSession(engine -> serverNameKnownToTheClient.set(engine.getPeerHost()))
+                                .build()).build(),
+                getTestServerBuilder().toBuilder().serverSSLSettings(ServerSSLSettings.builder()
+                        .sslContext(getServerSSLContext()).build()).build());
+
+        InetSocketAddress acceptedPeer = serverClientIOsession.getSocketAddress();
+        assertThat(acceptedPeer.getHostString()).isEqualTo(acceptedPeer.getAddress().getHostAddress());
+        assertThat(serverNameKnownToTheClient.get()).isEqualTo("localhost");
+    }
+
     private static ClientBuilder sslClientBuilder(int port) {
         return getTestClientBuilder(port).toBuilder()
                 .SSLSettings(SSLSettings.builder().sslContext(getClientSSLContext()).build())
@@ -224,6 +266,45 @@ class SSLTest extends AbstractTest {
         setupTestEnvAndWaitForConnections(clientBuilderWithoutCertificate(), serverBuilderWithClientAuth(false, true));
 
         verify(serverIoEventsListener).onSSLHandshake(eq(serverClientIOsession), isNull());
+    }
+
+    @Test
+    void refusesEverySessionWhenTheServerEngineSetupFails() {
+        setupTestEnv(sslClientBuilder(port), getTestServerBuilder().toBuilder()
+                .serverSSLSettings(ServerSSLSettings.builder().sslContext(getServerSSLContext())
+                        .engineSetupForSecureSession(SSLTest::failingEngineSetup).build())
+                .build());
+
+        server.start();
+        client.start();
+
+        verifyEngineSetupFailure(serverIoEventsListener);
+        verify(clientIoEventsListener, never()).onConnected(any());
+    }
+
+    @Test
+    void refusesToConnectAndRetriesWhenTheClientEngineSetupFails() {
+        setupTestEnv(getTestClientBuilder().toBuilder()
+                .connectionRetry(Duration.ofMillis(50))
+                .SSLSettings(SSLSettings.builder().sslContext(getClientSSLContext())
+                        .engineSetupForSecureSession(SSLTest::failingEngineSetup).build())
+                .build(), serverBuilderWithClientAuth(false, false));
+
+        server.start();
+        client.start();
+
+        verifyEngineSetupFailure(clientIoEventsListener);
+        verify(serverIoEventsListener, never()).onConnected(any());
+    }
+
+    private static void failingEngineSetup(SSLEngine engine) {
+        throw new IllegalArgumentException("no such cipher suite");
+    }
+
+    private static void verifyEngineSetupFailure(IOEventsListener listener) {
+        verify(listener, timeout(10_000).atLeast(2)).onFailedSSLHandshake(any(), assertArg(e ->
+                assertThat(e).hasMessageContaining("engineSetupForSecureSession").hasRootCauseMessage("no such cipher suite")));
+        verify(listener, never()).onConnected(any());
     }
 
     private ClientBuilder clientBuilderWithoutCertificate() {

@@ -32,8 +32,7 @@ import static org.mockito.ArgumentMatchers.any;
 class NapIdLoadBalancerTest {
 
     /**
-     * The balancer's slot registry is shared by every test in the JVM, so each test uses NAPI IDs nobody
-     * else has seen. They start above {@code NR_CPUS} the way the kernel's do.
+     * They start above {@code NR_CPUS} the way the kernel's do.
      */
     private static final AtomicInteger NEXT_NAPID = new AtomicInteger(8193);
 

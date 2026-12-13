@@ -25,7 +25,6 @@ import org.lolaf.betty.api.RemoteSessionsFilter;
 import org.lolaf.betty.api.io.*;
 import org.lolaf.betty.api.settings.IOBufferPoolSettings;
 import org.lolaf.betty.api.settings.IOSettings;
-import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
 import org.lolaf.betty.api.ss.SelectStrategy;
 import org.lolaf.betty.api.stats.IOStats;
 import org.lolaf.ringos.Deadline;
@@ -141,7 +140,7 @@ class IOSessionImpl implements IOSession {
     private IOWorkerImpl ownerWorker;
 
     public IOSessionImpl(boolean clientSession, SocketChannel socket, BaseBuilder baseBuilder, IOSettings ioSettings, RemoteSessionsFilter remoteSessionsFilter,
-                         IOBufferPool sharedIOBufferPool, IOWorkersGroupSettings ioWorkersGroupSettings) {
+                         IOBufferPool sharedIOBufferPool) {
         checkReadBufferSizes(ioSettings);
         this.socket = socket;
         this.ioEventsListener = baseBuilder.getIoEventsListener();
@@ -190,13 +189,8 @@ class IOSessionImpl implements IOSession {
                 : InactiveWriteWatermarkStateTracker.INSTANCE;
         this.ioWriter = new ActiveIOWriter();
         IOStats localIOStats = baseBuilder.getIoStatsProvider().get(this);
-        if (localIOStats instanceof IOStats.VoidStats) {
-            localIOStats = ensureCorrectVoidIOStatsInCaseOfLoadCalculation(ioWorkersGroupSettings, (IOStats.VoidStats) localIOStats);
-        } else {
-            localIOStats = new FailSafeIOStats(localIOStats);
-        }
-        this.ioStats = localIOStats;
-        this.activeIOStats = ioStats.enabledByDefault() ? ioStats : ensureCorrectVoidIOStatsInCaseOfLoadCalculation(ioWorkersGroupSettings, IOStats.VoidStats.getInstance());
+        this.ioStats = localIOStats instanceof IOStats.VoidStats ? localIOStats : new FailSafeIOStats(localIOStats);
+        this.activeIOStats = ioStats.enabledByDefault() ? ioStats : IOStats.VoidStats.getInstance();
         this.maxBytesCountPerWriteCycle = ioSettings.getMaxBytesCountPerWriteCycle();
         this.trackReceiveTime = ioSettings.isTrackReceiveTime();
         this.tags = new HashSet<>();
@@ -209,27 +203,6 @@ class IOSessionImpl implements IOSession {
             throw new IllegalArgumentException("maxReadBufferSize " + ioSettings.getMaxReadBufferSize()
                     + " is smaller than readBufferSize " + ioSettings.getReadBufferSize());
         }
-    }
-
-    private static IOStats ensureCorrectVoidIOStatsInCaseOfLoadCalculation(IOWorkersGroupSettings ioWorkersGroupSettings, IOStats.VoidStats voidStats) {
-        if (ioWorkersGroupSettings.getIoWorkerLoadBalancer().requiresIOWorkersLoadComputation()) {
-            // important if we want to be able to calculate workers we must make sure that in case of a void stats listener
-            // we still return the System.nanoTime() when asking for the time, or we won't be able to calculate anything
-            // for the work load
-            return new IOStats() {
-
-                @Override
-                public boolean enabledByDefault() {
-                    return false;
-                }
-
-                @Override
-                public long getTimeInNanos(Operation operation) {
-                    return System.nanoTime();
-                }
-            };
-        }
-        return voidStats;
     }
 
     private static void discardRemaining(ByteBuffer bufferOut) {
@@ -729,14 +702,20 @@ class IOSessionImpl implements IOSession {
     void onOperationReadInternal(long localReceiveTimeInNanos) throws IOException {
         if (ioWorkerStatsEnabled) {
             long localReadStartTime = activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_READ);
+            long cpuTimeStart = cpuTimeInNanos(localReadStartTime);
             processRead(localReceiveTimeInNanos, localReadStartTime);
-            cpuTimeStats.readCpuTimeInNanos += activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_READ) - localReadStartTime;
+            cpuTimeStats.readCpuTimeInNanos += cpuTimeInNanos(activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_READ)) - cpuTimeStart;
             return;
         }
-        processRead(localReceiveTimeInNanos, 0L);
+        processRead(localReceiveTimeInNanos, activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_READ));
     }
 
-    private void processRead(long localReceiveTimeInNanos, long localReadStartTime) throws IOException {
+    private long cpuTimeInNanos(long ioStatsTimeInNanos) {
+        // an IOStats that is off or does not time the operation returns a constant, which would hide the load
+        return ownerWorker.isLoadMeasured() ? System.nanoTime() : ioStatsTimeInNanos;
+    }
+
+    void processRead(long localReceiveTimeInNanos, long localReadStartTime) throws IOException {
         int readenBytes = readFromSocket(readBuffer);
         activeIOStats.onSocketRead(this, readenBytes, localReadStartTime);
         processIOEventsListenerOnRead(readBuffer.flip(), localReceiveTimeInNanos);
@@ -804,16 +783,16 @@ class IOSessionImpl implements IOSession {
 
     private void processPendingRequests(int maxWritableBytesCount) throws IOException {
         if (isPendingWriteNotFullyWritten()) {
-            maxWritableBytesCount -= resumePendingWrite(0L);
+            maxWritableBytesCount -= resumePendingWrite(activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE));
         }
         // nothing may be polled while a message is half out, whoever left it there: a request taken from the ring now
         // would put its bytes in the middle of that one
         while (canContinueProcessingIOThreadRequests(maxWritableBytesCount)
                 && ioThreadRequests.poll(localIOThreadWorkRequestConsumer)) {
             if (localIOThreadRequest.isIOWriteOperation()) {
-                maxWritableBytesCount -= processIOWriteOperationForRegularBuffer(0L);
+                maxWritableBytesCount -= processIOWriteOperationForRegularBuffer(activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE));
             } else if (localIOThreadRequest.isIOWriteOperationWithByteBufferBuilder()) {
-                maxWritableBytesCount -= processIOWriteOperationForByteBufferBuilder(0L);
+                maxWritableBytesCount -= processIOWriteOperationForByteBufferBuilder(activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE));
             } else {
                 executeTask(localIOThreadRequest.task, localIOThreadRequest.taskCallback);
                 localIOThreadRequest.cleanIOThreadTask();
@@ -825,24 +804,27 @@ class IOSessionImpl implements IOSession {
     private void processPendingRequestsWithStats(int maxWritableBytesCount) throws IOException {
         if (isPendingWriteNotFullyWritten()) {
             long resumeStartTime = activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE);
+            long cpuTimeStart = cpuTimeInNanos(resumeStartTime);
             maxWritableBytesCount -= resumePendingWrite(resumeStartTime);
-            cpuTimeStats.writeCpuTimeInNanos += activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE) - resumeStartTime;
+            cpuTimeStats.writeCpuTimeInNanos += cpuTimeInNanos(activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE)) - cpuTimeStart;
         }
         while (canContinueProcessingIOThreadRequests(maxWritableBytesCount)
                 && ioThreadRequests.poll(localIOThreadWorkRequestConsumer)) {
             if (localIOThreadRequest.isIOWriteOperation()) {
                 long startTime = activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE);
+                long cpuTimeStart = cpuTimeInNanos(startTime);
                 maxWritableBytesCount -= processIOWriteOperationForRegularBuffer(startTime);
-                cpuTimeStats.writeCpuTimeInNanos += activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE) - startTime;
+                cpuTimeStats.writeCpuTimeInNanos += cpuTimeInNanos(activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE)) - cpuTimeStart;
             } else if (localIOThreadRequest.isIOWriteOperationWithByteBufferBuilder()) {
                 long startTime = activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE);
+                long cpuTimeStart = cpuTimeInNanos(startTime);
                 maxWritableBytesCount -= processIOWriteOperationForByteBufferBuilder(startTime);
-                cpuTimeStats.writeCpuTimeInNanos += activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE) - startTime;
+                cpuTimeStats.writeCpuTimeInNanos += cpuTimeInNanos(activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE)) - cpuTimeStart;
             } else {
-                long startTime = activeIOStats.getTimeInNanos(IOStats.Operation.IO_THREAD_TASK);
+                long cpuTimeStart = cpuTimeInNanos(activeIOStats.getTimeInNanos(IOStats.Operation.IO_THREAD_TASK));
                 executeTask(localIOThreadRequest.task, localIOThreadRequest.taskCallback);
                 localIOThreadRequest.cleanIOThreadTask();
-                cpuTimeStats.tasksCpuTimeInNanos += activeIOStats.getTimeInNanos(IOStats.Operation.IO_THREAD_TASK) - startTime;
+                cpuTimeStats.tasksCpuTimeInNanos += cpuTimeInNanos(activeIOStats.getTimeInNanos(IOStats.Operation.IO_THREAD_TASK)) - cpuTimeStart;
             }
         }
         clearWriteInterestUnlessRequeued();

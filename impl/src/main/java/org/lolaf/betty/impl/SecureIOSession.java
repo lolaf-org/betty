@@ -24,7 +24,6 @@ import org.lolaf.betty.api.io.IOBufferPool;
 import org.lolaf.betty.api.io.IOSession;
 import org.lolaf.betty.api.io.IOWorker;
 import org.lolaf.betty.api.settings.IOSettings;
-import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
 import org.lolaf.betty.api.settings.SSLSettings;
 import org.lolaf.betty.api.settings.ServerSSLSettings;
 import org.lolaf.betty.api.ss.SelectStrategy;
@@ -52,6 +51,7 @@ class SecureIOSession extends IOSessionImpl {
     private final Duration handshakeTimeout;
     private boolean encodedBytesPending;
     private SSLHandshake handshake;
+    private SSLHandshakeException engineSetupFailure;
     private volatile boolean handshaking = true;
     private volatile long handshakeDeadlineInNanos;
     private IOWorkerImpl handOffTarget;
@@ -59,9 +59,9 @@ class SecureIOSession extends IOSessionImpl {
     private long handshakeDoneTimeInNanos;
 
     public SecureIOSession(boolean clientSession, SocketChannel socket, BaseBuilder baseBuilder, IOSettings ioSettings, RemoteSessionsFilter remoteSessionsFilter,
-                           IOBufferPool sharedIOBufferPool, IOWorkersGroupSettings ioWorkersGroupSettings) {
+                           IOBufferPool sharedIOBufferPool) {
         super(clientSession, socket, baseBuilder, ioSettings, remoteSessionsFilter,
-                sharedIOBufferPool, ioWorkersGroupSettings);
+                sharedIOBufferPool);
         if (baseBuilder instanceof ServerBuilder) {
             ServerSSLSettings sslSettings = ((ServerBuilder) baseBuilder).getServerSSLSettings();
             sslEngine = getSslEngine(sslSettings.getSslContext(), false);
@@ -98,12 +98,15 @@ class SecureIOSession extends IOSessionImpl {
         try {
             sslSettings.getEngineSetupForSecureSession().accept(sslEngine);
         } catch (Exception ex) {
-            log.error("Failed to call engineSetupForSecureSession", ex);
+            log.error("engineSetupForSecureSession failed, refusing session {}", getId(), ex);
+            engineSetupFailure = new SSLHandshakeException("engineSetupForSecureSession failed: " + ex);
+            engineSetupFailure.initCause(ex);
         }
     }
 
     private SSLEngine getSslEngine(SSLContext sslSettings, boolean clientMode) {
-        SSLEngine sslEngineInstance = sslSettings.createSSLEngine(getSocketAddress().getHostName(), getSocketAddress().getPort());
+        // never getHostName: it looks an accepted peer's name up in DNS, which would block the IO thread
+        SSLEngine sslEngineInstance = sslSettings.createSSLEngine(getSocketAddress().getHostString(), getSocketAddress().getPort());
         sslEngineInstance.setUseClientMode(clientMode);
         return sslEngineInstance;
     }
@@ -135,6 +138,10 @@ class SecureIOSession extends IOSessionImpl {
     @Override
     boolean start(Selector selector, SelectStrategy selectStrategy, Consumer<IOSession> sessionStoppedConsumer, Consumer<IOSession> tasksRingBufferFullConsumer,
                   Consumer<IOSession> writesRingBufferFullConsumer, Thread ioWorkerThread, IOWorker ioWorker) throws IOException {
+        if (engineSetupFailure != null) {
+            // the engine may lack a check the application asked for
+            throw engineSetupFailure;
+        }
         log.debug("SSL handshake initiated for {}", getId());
         // before anything can fail: stop() does nothing to a session that was never marked started, and from here on
         // there is a socket registered with a selector that has to be closed however the handshake turns out
@@ -402,12 +409,15 @@ class SecureIOSession extends IOSessionImpl {
             advanceHandshake(localReceiveTimeInNanos);
             return;
         }
-        IOStats ioStats = getActiveIOStats();
-        long localReadStartTime = ioStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_READ);
+        super.onOperationReadInternal(localReceiveTimeInNanos);
+    }
+
+    @Override
+    void processRead(long localReceiveTimeInNanos, long localReadStartTime) throws IOException {
         ByteBuffer readBuffer = getReadBuffer();
         int readenBytes = super.readFromSocket(readBuffer);
         readBuffer.flip();
-        unwrapReadBuffer(readBuffer, readenBytes, localReceiveTimeInNanos, ioStats, localReadStartTime);
+        unwrapReadBuffer(readBuffer, readenBytes, localReceiveTimeInNanos, getActiveIOStats(), localReadStartTime);
     }
 
     /**

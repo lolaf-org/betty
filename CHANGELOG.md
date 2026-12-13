@@ -15,46 +15,42 @@ matching `[x.y.z]:` link definition at the foot of the file.
 
 ### Added
 
-- **`BusyPollSelectStrategy`, an experimental select strategy for the lowest latency over a real network.** The IO thread
-  fetches packets from the network card itself instead of waiting for its interrupt. It holds a core under traffic, as
-  busy spinning does, and gives it back when the traffic stops. Use it with `NapIdLoadBalancer` and one IO thread per RX
-  queue. It needs Linux 6.9 and `--add-opens java.base/sun.nio.ch=ALL-UNNAMED`; without them it logs a warning and waits
-  normally.
-- **`NapIdLoadBalancer.getPinningInstance()` pins each IO thread to the CPU that takes its RX queue's interrupts**, and
-  follows them when they move. You no longer have to find out which worker serves which queue. It needs
-  `ioWorkersRebalanceInterval` and Linux 6.8, and logs each change. `getInstance()` still leaves the threads where they are,
-  and is the one to use with `BusyPollSelectStrategy`.
-- **A load balancer of your own can pin IO threads too**, by implementing `IOWorkerLoadBalancer.pinsIOWorkers` and
-  `selectCpus`. Existing ones need no change.
-- **`NapIdLoadBalancer` warns when a group has more IO threads than its network adapters have RX queues**, since the extra
-  threads stay without sessions.
-- **The documentation has its own site, <https://betty.lolaf.org/>**, with a page per topic. The README is now an
-  introduction.
+- **`BusyPollSelectStrategy`, experimental, for the lowest latency over a real network.** The IO thread fetches packets from
+  the network card instead of waiting for its interrupt, and holds a core under traffic. Use it with `NapIdLoadBalancer`.
+  It needs Linux 6.9 and `--add-opens java.base/sun.nio.ch=ALL-UNNAMED`; without them it logs a warning and waits normally.
+- **`NapIdLoadBalancer.getPinningInstance()` pins each IO thread to the CPU that takes its RX queue's interrupts.** It needs
+  Linux 6.8 and `ioWorkersRebalanceInterval`. Keep `getInstance()`, which does not pin, with `BusyPollSelectStrategy`.
+- **Your own load balancer can pin IO threads**, with `IOWorkerLoadBalancer.pinsIOWorkers` and `selectCpus`. Existing ones
+  need no change.
+- **`NapIdLoadBalancer` warns when a group has more IO threads than its network cards have RX queues**: the extra threads
+  stay without sessions.
+- **The documentation has its own site, <https://betty.lolaf.org/>.**
 
 ### Changed
 
-- **The `-XX:AutoBoxCacheMax` warning now says what to set it to.** It explains the cost, garbage made on the IO
-  threads, and gives the number of descriptors the process has open as the starting point. It used to suggest the
-  descriptor limit, often hundreds of thousands, which makes the JVM allocate an `Integer` for each at startup and
-  wastes megabytes of heap.
+- **A TLS client that connects by IP address and checks the server's host name now checks the certificate against that
+  address**, not against the name DNS has for it. Connect by name if the certificate only has a name.
+- **The `-XX:AutoBoxCacheMax` warning suggests a much smaller value**, based on the descriptors the process has open. The
+  former one could waste megabytes of heap.
 
 ### Fixed
 
-- **Security: `ServerSSLSettings.needClientAuth(true)` now refuses a client without a certificate.** It had no effect in
-  any earlier version: such a client completed the TLS handshake and was served. If you rely on client certificates,
-  upgrade, or call `engine.setNeedClientAuth(true)` in `engineSetupForSecureSession`. After upgrading, clients without a
-  certificate that used to connect are refused.
-- **`IOWorkerStats` are now collected at every interval.** They were collected once and then stopped without an error,
-  unless the group used `MinIOThreadLoadSessionLoadBalancer`.
-- **Turning `IOWorkerStats` off no longer disturbs `MinIOThreadLoadSessionLoadBalancer`.** `enableIOWorkerStats(false)`
-  also stopped the load measurement the balancer needs, for good. With this balancer, statistics that are off by default
-  are no longer called until you enable them.
-- **A listener's `onTask` is now called.** `IOEventsListener.onTask` lets an application decide how a task given to
-  `IOSession.processTask` runs, such as handing it to another thread. An override was never called: the task always
-  ran on the IO thread as the default does. A listener overriding `onTask` now runs every task of its sessions, so
-  check that the override runs the task and calls its callback.
-- **`IOBufferPoolStats.onHitRatio` is no longer called with `NaN`.** A period in which the pool was asked for no buffer
-  has no hit ratio, and reported `NaN` with zero requests. `onHitRatio` is now skipped for such a period.
+- **Security: `ServerSSLSettings.needClientAuth(true)` had no effect**, and clients without a certificate were accepted. They
+  are now refused. If you cannot upgrade, call `engine.setNeedClientAuth(true)` in `engineSetupForSecureSession`.
+- **Security: a session went on when `engineSetupForSecureSession` threw**, without the rest of the setup. It is now refused,
+  and `onFailedSSLHandshake` receives the exception.
+- **Security: a slow DNS server could freeze the sessions of a TLS server** each time a client connected.
+- **Security: a silent peer could hold a TLS session for ever**, despite `handshakeTimeout`, when rebalancing moved the
+  session during its handshake.
+- **`NapIdLoadBalancer` left IO threads without sessions** when several groups used different network cards.
+- **`MinIOThreadLoadSessionLoadBalancer` underestimated the load** of TLS sessions, and of sessions whose statistics were
+  turned off. Turning `IOWorkerStats` off also stopped it from measuring anything.
+- **`IOWorkerStats` were collected only once**, unless the group used `MinIOThreadLoadSessionLoadBalancer`. They also had no
+  read time for TLS sessions.
+- **`IOStats.onSocketRead` and `onSocketWrite` received zero as start time**, unless `IOWorkerStats` were on.
+- **`IOEventsListener.onTask` was never called.** If you override it, check that it runs the task and calls its callback: it
+  now receives every task given to `IOSession.processTask`.
+- **`IOBufferPoolStats.onHitRatio` received `NaN`** when no buffer was asked for during a period. It is no longer called then.
 
 ## [0.9.6] - 2026-11-27
 

@@ -84,6 +84,32 @@ class IOThreadPinningTest {
     }
 
     @Test
+    void leavesItsCpuWhenTheNextOneIsRefused() {
+        when(cLibrary.getThreadAffinity()).thenReturn(cpus(0, 1, 2));
+        when(cLibrary.setThreadAffinity(9)).thenReturn(CLibrary.EINVAL);
+
+        assertThat(pinning.pinTo(2)).isEqualTo(2);
+        assertThat(pinning.pinTo(9)).isNull();
+
+        InOrder calls = inOrder(cLibrary);
+        calls.verify(cLibrary).setThreadAffinity(2);
+        calls.verify(cLibrary).setThreadAffinity(9);
+        calls.verify(cLibrary).setThreadAffinity(cpus(0, 1, 2));
+    }
+
+    @Test
+    void warnsOnceAboutACpuRefusedAgain() {
+        when(cLibrary.getThreadAffinity()).thenReturn(cpus(0, 1));
+        when(cLibrary.setThreadAffinity(9)).thenReturn(CLibrary.EINVAL, CLibrary.EINVAL, 0);
+
+        assertThat(pinning.pinTo(9)).isNull();
+        assertThat(pinning.pinTo(9)).isNull();
+        assertThat(logger.getAllLoggingEvents()).hasSize(1);
+
+        assertThat(pinning.pinTo(9)).isEqualTo(9);
+    }
+
+    @Test
     void warnsWhenThePlatformHasNoAffinity() {
         when(cLibrary.getThreadAffinity()).thenReturn(new BitSet());
 
@@ -91,5 +117,26 @@ class IOThreadPinningTest {
 
         verify(cLibrary, never()).setThreadAffinity(anyInt());
         assertThat(onlyWarning().getFormattedMessage()).contains("does not support it");
+    }
+
+    @Test
+    void tellsItIsStillPinnedWhenItsCpusAreRefused() {
+        when(cLibrary.getThreadAffinity()).thenReturn(cpus(0, 1));
+        when(cLibrary.setThreadAffinity(cpus(0, 1))).thenReturn(CLibrary.EINVAL, CLibrary.EINVAL, 0);
+
+        assertThat(pinning.pinTo(2)).isEqualTo(2);
+        assertThat(pinning.pinTo(null)).isEqualTo(2);
+        assertThat(pinning.pinTo(null)).isEqualTo(2);
+        assertThat(logger.getAllLoggingEvents()).filteredOn(e -> Level.WARN.equals(e.getLevel())).singleElement()
+                .extracting(LoggingEvent::getFormattedMessage).asString().contains("CPU(s) {0, 1}", "It runs on CPU(s) 2");
+
+        assertThat(pinning.pinTo(null)).isNull();
+    }
+
+    @Test
+    void loadsNoNativeCodeToReleaseAThreadThatWasNeverPinned() {
+        assertThat(new IOThreadPinning(() -> {
+            throw new AssertionError("native code loaded");
+        }).pinTo(null)).isNull();
     }
 }

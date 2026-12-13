@@ -81,7 +81,11 @@ measure on your machine before relying on them.
 - **It needs `ioWorkersRebalanceInterval` and Linux 6.8 or later.** It needs no privilege and no extra library.
 - **Two threads never get the same CPU.** When the interrupts of their queues share one, those threads stay where they are
   and a warning says so. Give each queue a CPU of its own first, and keep `irqbalance` from moving them.
-- **A thread you start from a callback inherits the CPU of the IO thread.** Start yours elsewhere.
+- **A thread you start from a callback inherits the CPU of the IO thread.** Start yours elsewhere. The same happens to a
+  `scheduledExecutorService` of several threads given to a client, since a pool starts its threads when it first needs them:
+  call `prestartAllCoreThreads()` on it before starting the client.
+- **A CPU the process may not use**, in a container for example, is refused: a warning says so, and the thread goes back to the
+  CPUs it had until the CPU is allowed.
 - **Do not give a spinning IO thread a real-time priority** on that CPU: it can keep the kernel from handling the packets it is
   waiting for.
 

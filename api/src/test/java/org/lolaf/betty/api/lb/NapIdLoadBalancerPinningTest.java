@@ -48,7 +48,7 @@ class NapIdLoadBalancerPinningTest {
     private final Map<Integer, Integer> cpuByNapiId = new HashMap<>();
     private final Map<IOWorker, List<IOSession>> sessions = new HashMap<>();
     private final AtomicInteger nextNapiId = new AtomicInteger(8193);
-    private final NapIdLoadBalancer lb = new NapIdLoadBalancer(true, new RxQueueSlots(), this::cpuOf, address -> Optional.empty());
+    private final NapIdLoadBalancer lb = new NapIdLoadBalancer(true, this::cpuOf, address -> Optional.empty());
 
     private OptionalInt cpuOf(int napiId) {
         Integer cpu = cpuByNapiId.get(napiId);
@@ -189,6 +189,31 @@ class NapIdLoadBalancerPinningTest {
 
         assertThat(lb.selectCpus(new IOWorker[]{worker})).isEmpty();
         assertThat(warnings()).singleElement().asString().contains("w0", "[4, 5]");
+    }
+
+    @Test
+    void ignoresTheLostQueueOfASilentSession() throws IOException {
+        IOWorker worker = worker("w0");
+        int lostNapiId = nextNapiId.getAndIncrement();
+        connect(lostNapiId, worker);
+        connect(queueServedBy(4), worker);
+
+        assertThat(lb.selectCpus(new IOWorker[]{worker})).containsOnly(Map.entry(worker, 4));
+        assertThat(warnings()).isEmpty();
+    }
+
+    @Test
+    void pinsEveryWorkerOfTwoGroupsOnDifferentNetworkCards() throws IOException {
+        IOWorker[] first = {worker("first-0"), worker("first-1")};
+        IOWorker[] second = {worker("second-0"), worker("second-1")};
+
+        for (int queue = 0; queue < 2; queue++) {
+            connect(queueServedBy(queue), first);
+            connect(queueServedBy(2 + queue), second);
+        }
+
+        assertThat(lb.selectCpus(first)).containsOnlyKeys(first);
+        assertThat(lb.selectCpus(second)).containsOnlyKeys(second);
     }
 
     @Test
