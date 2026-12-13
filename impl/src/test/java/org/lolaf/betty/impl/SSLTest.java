@@ -18,6 +18,7 @@ package org.lolaf.betty.impl;
 import org.lolaf.ringos.Deadline;
 import org.lolaf.betty.api.ServerBuilder;
 import org.lolaf.betty.api.ClientBuilder;
+import org.lolaf.betty.api.io.IOEventsListener;
 import org.lolaf.betty.api.io.IOSession;
 import org.lolaf.betty.api.io.IOWorker;
 import org.lolaf.betty.api.settings.IOSettings;
@@ -224,6 +225,45 @@ class SSLTest extends AbstractTest {
         setupTestEnvAndWaitForConnections(clientBuilderWithoutCertificate(), serverBuilderWithClientAuth(false, true));
 
         verify(serverIoEventsListener).onSSLHandshake(eq(serverClientIOsession), isNull());
+    }
+
+    @Test
+    void refusesEverySessionWhenTheServerEngineSetupFails() {
+        setupTestEnv(sslClientBuilder(port), getTestServerBuilder().toBuilder()
+                .serverSSLSettings(ServerSSLSettings.builder().sslContext(getServerSSLContext())
+                        .engineSetupForSecureSession(SSLTest::failingEngineSetup).build())
+                .build());
+
+        server.start();
+        client.start();
+
+        verifyEngineSetupFailure(serverIoEventsListener);
+        verify(clientIoEventsListener, never()).onConnected(any());
+    }
+
+    @Test
+    void refusesToConnectAndRetriesWhenTheClientEngineSetupFails() {
+        setupTestEnv(getTestClientBuilder().toBuilder()
+                .connectionRetry(Duration.ofMillis(50))
+                .SSLSettings(SSLSettings.builder().sslContext(getClientSSLContext())
+                        .engineSetupForSecureSession(SSLTest::failingEngineSetup).build())
+                .build(), serverBuilderWithClientAuth(false, false));
+
+        server.start();
+        client.start();
+
+        verifyEngineSetupFailure(clientIoEventsListener);
+        verify(serverIoEventsListener, never()).onConnected(any());
+    }
+
+    private static void failingEngineSetup(SSLEngine engine) {
+        throw new IllegalArgumentException("no such cipher suite");
+    }
+
+    private static void verifyEngineSetupFailure(IOEventsListener listener) {
+        verify(listener, timeout(10_000).atLeast(2)).onFailedSSLHandshake(any(), assertArg(e ->
+                assertThat(e).hasMessageContaining("engineSetupForSecureSession").hasRootCauseMessage("no such cipher suite")));
+        verify(listener, never()).onConnected(any());
     }
 
     private ClientBuilder clientBuilderWithoutCertificate() {

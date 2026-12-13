@@ -44,6 +44,9 @@ matching `[x.y.z]:` link definition at the foot of the file.
   any earlier version: such a client completed the TLS handshake and was served. If you rely on client certificates,
   upgrade, or call `engine.setNeedClientAuth(true)` in `engineSetupForSecureSession`. After upgrading, clients without a
   certificate that used to connect are refused.
+- **Security: a session is now refused when `engineSetupForSecureSession` throws.** The exception was only logged and the
+  session went on without the rest of the setup, such as the check of the server's host name. `onFailedSSLHandshake` now
+  receives it, and a client tries again as after any failed handshake.
 - **`IOWorkerStats` are now collected at every interval.** They were collected once and then stopped without an error,
   unless the group used `MinIOThreadLoadSessionLoadBalancer`.
 - **Turning `IOWorkerStats` off no longer disturbs `MinIOThreadLoadSessionLoadBalancer`.** `enableIOWorkerStats(false)`

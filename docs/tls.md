@@ -29,7 +29,9 @@ Server server = ServerBuilder.builder()
 ```
 
 `engineSetupForSecureSession` receives the JDK's `SSLEngine` of each session before its handshake. Choose the protocols, the
-cipher suites and the application protocols (ALPN) there.
+cipher suites and the application protocols (ALPN) there. When it throws, the session is closed and the exception is the cause of
+the one given to `onFailedSSLHandshake`. Up to version 0.9.6 the exception was only logged, and the session went on without the
+rest of the setup.
 
 **A client does not check the server's host name by default.** The JDK only does it for HTTPS connections of its own, so a
 client accepts any certificate its trust store accepts, whoever it was issued to. The client above turns the check on.
@@ -65,7 +67,7 @@ ServerBuilder.builder()
 | `onSSLHandshake` | The handshake succeeded, just before `onConnected` |
 | `onConnected` | The session is ready. With TLS this is after the handshake |
 | `onSessionRejected` | The `remoteSessionsFilter` refused the session |
-| `onFailedSSLHandshake` | The handshake failed or took too long. The session is closed |
+| `onFailedSSLHandshake` | The handshake failed or took too long, or `engineSetupForSecureSession` threw. The session is closed |
 | `onSSLSessionEnd` | The session is closing, before `onDisconnected` |
 
 A peer has 10 seconds to complete the handshake (`handshakeTimeout`), so that one that connects and stays silent does not

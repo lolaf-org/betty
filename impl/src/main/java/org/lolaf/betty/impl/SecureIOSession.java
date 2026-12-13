@@ -52,6 +52,7 @@ class SecureIOSession extends IOSessionImpl {
     private final Duration handshakeTimeout;
     private boolean encodedBytesPending;
     private SSLHandshake handshake;
+    private SSLHandshakeException engineSetupFailure;
     private volatile boolean handshaking = true;
     private volatile long handshakeDeadlineInNanos;
     private IOWorkerImpl handOffTarget;
@@ -98,7 +99,9 @@ class SecureIOSession extends IOSessionImpl {
         try {
             sslSettings.getEngineSetupForSecureSession().accept(sslEngine);
         } catch (Exception ex) {
-            log.error("Failed to call engineSetupForSecureSession", ex);
+            log.error("engineSetupForSecureSession failed, refusing session {}", getId(), ex);
+            engineSetupFailure = new SSLHandshakeException("engineSetupForSecureSession failed: " + ex);
+            engineSetupFailure.initCause(ex);
         }
     }
 
@@ -135,6 +138,10 @@ class SecureIOSession extends IOSessionImpl {
     @Override
     boolean start(Selector selector, SelectStrategy selectStrategy, Consumer<IOSession> sessionStoppedConsumer, Consumer<IOSession> tasksRingBufferFullConsumer,
                   Consumer<IOSession> writesRingBufferFullConsumer, Thread ioWorkerThread, IOWorker ioWorker) throws IOException {
+        if (engineSetupFailure != null) {
+            // the engine may lack a check the application asked for
+            throw engineSetupFailure;
+        }
         log.debug("SSL handshake initiated for {}", getId());
         // before anything can fail: stop() does nothing to a session that was never marked started, and from here on
         // there is a socket registered with a selector that has to be closed however the handshake turns out
