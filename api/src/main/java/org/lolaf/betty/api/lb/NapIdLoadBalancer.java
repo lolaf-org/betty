@@ -28,6 +28,7 @@ import java.net.InetAddress;
 import java.net.SocketOption;
 import java.nio.channels.NetworkChannel;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -35,6 +36,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.stream.Stream;
@@ -47,8 +49,8 @@ import java.util.stream.Stream;
  * sessions, which is logged as a warning.
  *
  * <p><b>Placement.</b> {@link #selectIOWorker(NetworkChannel, IOWorker[])} reads {@code SO_INCOMING_NAPI_ID}
- * and resolves it through a slot registry — each distinct NAPI ID takes the next slot on first sight, and
- * the worker is {@code slot % ioWorkers.length}. The registry is needed because a NAPI ID is not a queue
+ * and resolves it through the group's slots: each distinct NAPI ID takes the next one on first sight, and
+ * the worker is {@code slot % ioWorkers.length}. They are needed because a NAPI ID is not a queue
  * index: the kernel allocates it from a global counter that starts above {@code NR_CPUS} so it can never be
  * confused with a CPU id, which on a distro kernel built with {@code CONFIG_NR_CPUS=8192} means the first
  * queue reports 8193. The ID is {@code 0} until the socket has received traffic, in which case placement
@@ -69,27 +71,26 @@ import java.util.stream.Stream;
  * and driver that expose NAPI IDs. Loopback reports {@code 0}, so over loopback this balancer only ever
  * uses its fallback.
  *
- * <p>Obtain it via {@link #getInstance()} or {@link #getPinningInstance()}. The slot registry is shared deliberately, so
- * an RX queue keeps one slot across every worker group in the JVM.
+ * <p>Obtain it via {@link #getInstance()} or {@link #getPinningInstance()}. Each worker group has slots of its own, so the
+ * queues of another group's network card never leave its workers without sessions.
  */
 @Slf4j
 public final class NapIdLoadBalancer implements IOWorkerLoadBalancer {
 
     private static final SocketOption<Integer> NAPID_SO = getNapIdSo();
     private static final MinRegisteredSessionLoadBalancer FALLBACK = MinRegisteredSessionLoadBalancer.getInstance();
-    private static final RxQueueSlots SLOTS = new RxQueueSlots();
-    private static final NapIdLoadBalancer INSTANCE = new NapIdLoadBalancer(false, SLOTS, RxQueues::cpuOf, NetworkAdapter::owning);
-    private static final NapIdLoadBalancer PINNING_INSTANCE = new NapIdLoadBalancer(true, SLOTS, RxQueues::cpuOf, NetworkAdapter::owning);
+    private static final NapIdLoadBalancer INSTANCE = new NapIdLoadBalancer(false, RxQueues::cpuOf, NetworkAdapter::owning);
+    private static final NapIdLoadBalancer PINNING_INSTANCE = new NapIdLoadBalancer(true, RxQueues::cpuOf, NetworkAdapter::owning);
 
     private final boolean pinning;
-    private final RxQueueSlots slots;
+    private final Map<IOWorker, RxQueueSlots> slotsByFirstWorker;
     private final RxQueueCpus rxQueueCpus;
     private final IdleIOWorkersCheck idleIOWorkersCheck;
 
-    NapIdLoadBalancer(boolean pinning, RxQueueSlots slots, IntFunction<OptionalInt> cpuOfNapiId,
+    NapIdLoadBalancer(boolean pinning, IntFunction<OptionalInt> cpuOfNapiId,
                       Function<InetAddress, Optional<NetworkAdapter>> adapterOwning) {
         this.pinning = pinning;
-        this.slots = slots;
+        this.slotsByFirstWorker = Collections.synchronizedMap(new WeakHashMap<>());
         this.rxQueueCpus = new RxQueueCpus(cpuOfNapiId);
         this.idleIOWorkersCheck = new IdleIOWorkersCheck(adapterOwning);
     }
@@ -180,6 +181,7 @@ public final class NapIdLoadBalancer implements IOWorkerLoadBalancer {
 
     private Map<IOWorker, Set<Integer>> napiIdsByWorker(IOWorker[] ioWorkers) {
         Map<IOWorker, Set<Integer>> napiIdsByWorker = new LinkedHashMap<>();
+        RxQueueSlots slots = slotsOf(ioWorkers);
         for (int i = 0; i < ioWorkers.length; i++) {
             for (IOSession session : ioWorkers[i].getRegisteredSessions()) {
                 int napiId = napiIdOf(session);
@@ -190,6 +192,10 @@ public final class NapIdLoadBalancer implements IOWorkerLoadBalancer {
             }
         }
         return napiIdsByWorker;
+    }
+
+    private RxQueueSlots slotsOf(IOWorker[] group) {
+        return slotsByFirstWorker.computeIfAbsent(group[0], firstWorker -> new RxQueueSlots());
     }
 
     private static int napiIdOf(IOSession session) {
@@ -214,7 +220,7 @@ public final class NapIdLoadBalancer implements IOWorkerLoadBalancer {
                 return -1;
             }
             idleIOWorkersCheck.onChannel(networkChannel, ioWorkers);
-            int slot = slots.slotOf(napId);
+            int slot = slotsOf(ioWorkers).slotOf(napId);
             log.debug("NetworkChannel {} has RX queue Id {} in slot {}", networkChannel, napId, slot);
             return slot % ioWorkers.length;
         } catch (IOException e) {
