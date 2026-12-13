@@ -118,7 +118,7 @@ class IOWorkerImpl implements IOWorker {
         this.selectStrategy = threadGroup.getSelectStrategy().forIOThread();
         this.ioWorkersGroupSettings = ioWorkersGroupSettings;
         this.selectKeyConsumer = this::onSelectionKey;
-        this.ioWorkerStatistics = ioWorkersGroupSettings.getIoWorkerStatisticsProvider().get(this);
+        this.ioWorkerStatistics = new FailSafeIOWorkerStats(ioWorkersGroupSettings.getIoWorkerStatisticsProvider().get(this));
         boolean loadBalancerRequiresLoadComputation = ioWorkersGroupSettings.getIoWorkerLoadBalancer().requiresIOWorkersLoadComputation();
         this.enabledStatistics = ioWorkerStatistics.enabledByDefault();
         this.loadEma = loadBalancerRequiresLoadComputation
@@ -510,14 +510,17 @@ class IOWorkerImpl implements IOWorker {
     private void attach(IOSessionImpl session) throws IOException {
         session.attachToIOWorker(selector, selectStrategy, this::onSessionStopped, this::onIOSessionTasksBufferFull,
                 this::onIOSessionWritesBufferFull, this.ioWorkerThread, this);
-        session.onIOWorkerStatsEnabled(isCollectingStatistics());
         addRegisteredSession(session);
         log.info("IOSession {} has been attached to IOWorker {}", session.getId(), this.getName());
         session.onAttached();
     }
 
     private void addRegisteredSession(IOSessionImpl session) {
-        registeredSessions.add(session);
+        synchronized (registeredSessions) {
+            // together, or statistics toggled in between would miss the session
+            registeredSessions.add(session);
+            session.onIOWorkerStatsEnabled(isCollectingStatistics());
+        }
         ioSessionRingBufferStates.put(session, new RingBufferStates());
         computeTrackReceiveTime();
         watchHandshake(session);
@@ -855,9 +858,6 @@ class IOWorkerImpl implements IOWorker {
         }
         if (handOffTarget != null) {
             ((SecureIOSession) ioSession).handOffAfterHandshake(handOffTarget);
-        }
-        if (isCollectingStatistics()) {
-            ioSession.onIOWorkerStatsEnabled(true);
         }
         try {
             if (ioSession.start(selector, selectStrategy, this::onSessionStopped, this::onIOSessionTasksBufferFull,

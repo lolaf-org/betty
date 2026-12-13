@@ -774,7 +774,8 @@ class IOSessionImpl implements IOSession {
     }
 
     void onOperationWriteInternal() throws IOException {
-        if (ioWorkerStatsEnabled) {
+        // a read that overflows the queue writes it, and its own time already includes that
+        if (ioWorkerStatsEnabled && !processingReadOperation) {
             processPendingRequestsWithStats(maxBytesCountPerWriteCycle);
             return;
         }

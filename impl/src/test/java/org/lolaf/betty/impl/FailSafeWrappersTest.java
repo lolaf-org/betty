@@ -22,6 +22,7 @@ import org.lolaf.betty.api.io.IOEventsListener;
 import org.lolaf.betty.api.io.IOSession;
 import org.lolaf.betty.api.settings.IOSettings;
 import org.lolaf.betty.api.stats.IOStats;
+import org.lolaf.betty.api.stats.IOWorkerStats;
 
 import java.lang.reflect.Array;
 import java.lang.reflect.InvocationTargetException;
@@ -61,6 +62,14 @@ class FailSafeWrappersTest {
 
     static Stream<Method> guardedStatsMethods() {
         return statsMethods().filter(method -> method.getReturnType() == void.class);
+    }
+
+    static Stream<Method> workerStatsMethods() {
+        return methodsOf(IOWorkerStats.class);
+    }
+
+    static Stream<Method> guardedWorkerStatsMethods() {
+        return workerStatsMethods().filter(method -> method.getReturnType() == void.class);
     }
 
     private static Stream<Method> methodsOf(Class<?> type) {
@@ -123,6 +132,25 @@ class FailSafeWrappersTest {
     @MethodSource("guardedStatsMethods")
     void failSafeStatsKeepAThrowingCallbackFromTheIOThread(Method method) {
         IOStats failSafe = new FailSafeIOStats(throwing(IOStats.class));
+
+        assertThatCode(() -> call(method, failSafe, argumentsFor(method))).doesNotThrowAnyException();
+    }
+
+    @ParameterizedTest
+    @MethodSource("workerStatsMethods")
+    void failSafeWorkerStatsPassEveryCallOnWithItsArguments(Method method) throws Throwable {
+        IOWorkerStats application = mock(IOWorkerStats.class);
+        Object[] arguments = argumentsFor(method);
+
+        call(method, new FailSafeIOWorkerStats(application), arguments);
+
+        call(method, verify(application), arguments);
+    }
+
+    @ParameterizedTest
+    @MethodSource("guardedWorkerStatsMethods")
+    void failSafeWorkerStatsKeepAThrowingCallbackFromTheCollection(Method method) {
+        IOWorkerStats failSafe = new FailSafeIOWorkerStats(throwing(IOWorkerStats.class));
 
         assertThatCode(() -> call(method, failSafe, argumentsFor(method))).doesNotThrowAnyException();
     }
