@@ -26,6 +26,8 @@ matching `[x.y.z]:` link definition at the foot of the file.
   `selectCpus`. Existing ones need no change.
 - **`NapIdLoadBalancer` warns when a group has more IO threads than its network adapters have RX queues**, since the extra
   threads stay without sessions.
+- **The documentation has its own site, <https://betty.lolaf.org/>**, with a page per topic. The README is now an
+  introduction.
 
 ### Changed
 

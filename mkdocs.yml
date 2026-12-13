@@ -1,0 +1,25 @@
+site_name: Betty
+site_description: Low-latency TCP clients and servers for Java, without garbage, on the standard JVM and TCP stack.
+repo_name: lolaf-org/betty
+
+nav:
+  - Getting started:
+      - Overview: index.md
+      - getting-started.md
+      - examples.md
+  - Using betty:
+      - threading-model.md
+      - buffers.md
+      - back-pressure.md
+      - TLS: tls.md
+  - Performance:
+      - performance.md
+      - tuning-for-latency.md
+      - select-strategies.md
+      - load-balancing.md
+  - Operating:
+      - statistics.md
+  - Compared to other I/O libraries: comparisons.md
+  - Contributing:
+      - building.md
+  - API reference: https://javadoc.io/doc/org.lolaf.betty/betty-api

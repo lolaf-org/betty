@@ -44,3 +44,14 @@ jobs:
       tag: ${{ inputs.tag }}
       timeout-minutes: 45
     secrets: inherit
+
+  docs:
+    needs: release
+    if: ${{ !inputs.dryRun }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/docs.yml
+    with:
+      ref: ${{ inputs.performOnly && inputs.tag || format('v{0}', inputs.releaseVersion) }}
