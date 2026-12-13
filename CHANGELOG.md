@@ -24,6 +24,11 @@ matching `[x.y.z]:` link definition at the foot of the file.
   any earlier version: such a client completed the TLS handshake and was served. If you rely on client certificates,
   upgrade, or call `engine.setNeedClientAuth(true)` in `engineSetupForSecureSession`. After upgrading, clients without a
   certificate that used to connect are refused.
+- **`IOWorkerStats` are now collected at every interval.** They were collected once and then stopped without an error,
+  unless the group used `MinIOThreadLoadSessionLoadBalancer`.
+- **Turning `IOWorkerStats` off no longer disturbs `MinIOThreadLoadSessionLoadBalancer`.** `enableIOWorkerStats(false)`
+  also stopped the load measurement the balancer needs, for good. With this balancer, statistics that are off by default
+  are no longer called until you enable them.
 - **A listener's `onTask` is now called.** `IOEventsListener.onTask` lets an application decide how a task given to
   `IOSession.processTask` runs, such as handing it to another thread. An override was never called: the task always
   ran on the IO thread as the default does. A listener overriding `onTask` now runs every task of its sessions, so

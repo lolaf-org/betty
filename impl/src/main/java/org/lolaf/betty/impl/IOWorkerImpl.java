@@ -95,7 +95,7 @@ class IOWorkerImpl implements IOWorker {
     private long connectCpuTimeInNanos;
     private int selectedKeysCounter;
     private int pendingHandshakesCount;
-    private boolean enabledStatistics;
+    private volatile boolean enabledStatistics;
     private volatile boolean hasPendingCommands;
     private volatile boolean commandsClosed;
     private Runnable selectorWakeupIfNeeded;
@@ -116,7 +116,7 @@ class IOWorkerImpl implements IOWorker {
         this.selectKeyConsumer = this::onSelectionKey;
         this.ioWorkerStatistics = ioWorkersGroupSettings.getIoWorkerStatisticsProvider().get(this);
         boolean loadBalancerRequiresLoadComputation = ioWorkersGroupSettings.getIoWorkerLoadBalancer().requiresIOWorkersLoadComputation();
-        this.enabledStatistics = ioWorkerStatistics.enabledByDefault() || loadBalancerRequiresLoadComputation;
+        this.enabledStatistics = ioWorkerStatistics.enabledByDefault();
         this.loadEma = loadBalancerRequiresLoadComputation
                 ? ExponentialMovingAverage.fromTimeWindow(ioWorkersGroupSettings.getWorkersLoadEMATimeWindow(), ioWorkerStatistics.getStatsResolution()) : null;
         this.statsTask = this::runStats;
@@ -168,16 +168,27 @@ class IOWorkerImpl implements IOWorker {
             return;
         }
         enabledStatistics = enable;
-        // enable manually stats only if load EMA is not calculated, because iof calculated it cannot be unset
-        if (enabledStatistics && loadEma == null) {
+        if (isLoadMeasured()) {
+            // already collecting, and the load balancer needs it to go on
+            return;
+        }
+        if (enable) {
             resetStatsCounters();
             IOStatsScheduler.getInstance().register(statsTask, ioWorkerStatistics.getStatsResolution());
-        } else if (loadEma != null) {
+        } else {
             IOStatsScheduler.getInstance().unregister(statsTask);
         }
         synchronized (registeredSessions) {
-            registeredSessions.forEach(s -> s.onIOWorkerStatsEnabled(enabledStatistics));
+            registeredSessions.forEach(s -> s.onIOWorkerStatsEnabled(enable));
         }
+    }
+
+    private boolean isLoadMeasured() {
+        return loadEma != null;
+    }
+
+    private boolean isCollectingStatistics() {
+        return enabledStatistics || isLoadMeasured();
     }
 
     private void resetStatsCounters() {
@@ -204,7 +215,7 @@ class IOWorkerImpl implements IOWorker {
             throw new StartStopException(ex);
         }
         ioWorkerThread.start();
-        if (enabledStatistics) {
+        if (isCollectingStatistics()) {
             resetStatsCounters();
             IOStatsScheduler.getInstance().register(statsTask, ioWorkerStatistics.getStatsResolution());
         }
@@ -232,7 +243,7 @@ class IOWorkerImpl implements IOWorker {
         if (!running.getAndSet(false)) {
             return this;
         }
-        if (enabledStatistics) {
+        if (isCollectingStatistics()) {
             IOStatsScheduler.getInstance().unregister(statsTask);
         }
         if (selectorWakeupIfNeeded != null) {
@@ -568,6 +579,7 @@ class IOWorkerImpl implements IOWorker {
     }
 
     private void runStats() {
+        IOWorkerStats reportedStatistics = enabledStatistics ? ioWorkerStatistics : IOWorkerStats.VoidIOWorkerStats.getInstance();
         synchronized (registeredSessions) {
             AtomicLong totalCpuTimeTakenInNanos = new AtomicLong();
             registeredSessions.forEach(s -> {
@@ -577,33 +589,35 @@ class IOWorkerImpl implements IOWorker {
                 long localConnectCpuTime = connectCpuTimeInNanos;
                 int localSelectedKeysCounter = selectedKeysCounter;
                 resetStatsCounters();
-                ioWorkerStatistics.onStatsCollectionStart(this, statsTime);
+                reportedStatistics.onStatsCollectionStart(this, statsTime);
                 IOSessionImpl.CpuTimeStats transferTo = s.onIOWorkerStats(new IOSessionImpl.CpuTimeStats());
-                ioWorkerStatistics.onReadCPUTimeTaken(this, s, transferTo.getReadCpuTimeInNanos());
-                ioWorkerStatistics.onWriteCPUTimeTaken(this, s, transferTo.getWriteCpuTimeInNanos());
-                ioWorkerStatistics.onTasksCPUTimeTaken(this, s, transferTo.getTasksCpuTimeInNanos());
-                ioWorkerStatistics.onAcceptCPUTimeTaken(this, localAcceptCpuTime);
-                ioWorkerStatistics.onConnectCPUTimeTaken(this, localConnectCpuTime);
-                ioWorkerStatistics.onSelectedKeysCount(this, localSelectedKeysCounter);
+                reportedStatistics.onReadCPUTimeTaken(this, s, transferTo.getReadCpuTimeInNanos());
+                reportedStatistics.onWriteCPUTimeTaken(this, s, transferTo.getWriteCpuTimeInNanos());
+                reportedStatistics.onTasksCPUTimeTaken(this, s, transferTo.getTasksCpuTimeInNanos());
+                reportedStatistics.onAcceptCPUTimeTaken(this, localAcceptCpuTime);
+                reportedStatistics.onConnectCPUTimeTaken(this, localConnectCpuTime);
+                reportedStatistics.onSelectedKeysCount(this, localSelectedKeysCounter);
                 RingBufferStates ioSessionRingBufferState = ioSessionRingBufferStates.get(s);
                 if (ioSessionRingBufferState != null) {
                     if (ioSessionRingBufferState.getWritesBufferFull().getAndSet(false)) {
-                        ioWorkerStatistics.onSessionWritesRingBufferFull(this, s);
+                        reportedStatistics.onSessionWritesRingBufferFull(this, s);
                     }
                     if (ioSessionRingBufferState.getTasksBufferFull().getAndSet(false)) {
-                        ioWorkerStatistics.onSessionTasksRingBufferFull(this, s);
+                        reportedStatistics.onSessionTasksRingBufferFull(this, s);
                     }
                 }
-                if (loadEma != null) {
+                if (isLoadMeasured()) {
                     totalCpuTimeTakenInNanos.getAndAdd(localAcceptCpuTime
                             + localConnectCpuTime
                             + transferTo.getReadCpuTimeInNanos()
                             + transferTo.getWriteCpuTimeInNanos()
                             + transferTo.getTasksCpuTimeInNanos());
                 }
-                ioWorkerStatistics.onStatsCollectionEnd(this);
+                reportedStatistics.onStatsCollectionEnd(this);
             });
-            loadEma.update(TimeUnit.NANOSECONDS.toMicros(totalCpuTimeTakenInNanos.get()));
+            if (isLoadMeasured()) {
+                loadEma.update(TimeUnit.NANOSECONDS.toMicros(totalCpuTimeTakenInNanos.get()));
+            }
         }
     }
 
@@ -796,7 +810,7 @@ class IOWorkerImpl implements IOWorker {
         if (handOffTarget != null) {
             ((SecureIOSession) ioSession).handOffAfterHandshake(handOffTarget);
         }
-        if (enabledStatistics) {
+        if (isCollectingStatistics()) {
             ioSession.onIOWorkerStatsEnabled(true);
         }
         try {
