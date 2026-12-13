@@ -16,7 +16,7 @@
 package org.lolaf.betty.benchmarks.impl;
 
 import lombok.extern.slf4j.Slf4j;
-import net.openhft.affinity.Affinity;
+import org.lolaf.betty.benchmarks.CorePinning;
 import org.openjdk.jmh.annotations.*;
 
 import java.io.IOException;
@@ -56,7 +56,7 @@ public class AbstractClientBenchmark {
     public void setup() {
         if (enableBenchmarkThreadCoreAffinity()) {
             log.info("Setting JMH core affinity to core " + JMH_CORE_AFFINITY);
-            Affinity.setAffinity(JMH_CORE_AFFINITY);
+            CorePinning.pinCurrentThreadTo(JMH_CORE_AFFINITY);
         }
         log.info("Starting benchmark for {}:{}, calling system gc", clientSettings, clientSelectorSettings);
         System.gc();

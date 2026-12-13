@@ -26,7 +26,7 @@ import io.netty.channel.*;
 import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import lombok.extern.slf4j.Slf4j;
-import net.openhft.affinity.Affinity;
+import org.lolaf.betty.benchmarks.CorePinning;
 import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.State;
 
@@ -47,7 +47,7 @@ public class NettyClient extends AbstractClientBenchmark {
         eventLoopGroup = new MultiThreadIoEventLoopGroup(1, r -> {
             return new Thread(() -> {
                 log.info("Setting IO core affinity to core " + IO_THREAD_CORE_AFFINITY);
-                Affinity.setAffinity(AbstractClientBenchmark.IO_THREAD_CORE_AFFINITY);
+                CorePinning.pinCurrentThreadTo(AbstractClientBenchmark.IO_THREAD_CORE_AFFINITY);
                 r.run();
             });
         }, NioIoHandler.newFactory());

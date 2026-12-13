@@ -11,6 +11,26 @@ matching `[x.y.z]:` link definition at the foot of the file.
 
 ## [Unreleased]
 
+## [0.9.7] - 2026-12-13
+
+### Added
+
+- **`BusyPollSelectStrategy`, an experimental select strategy for the lowest latency over a real network.** The IO thread
+  fetches packets from the network card itself instead of waiting for its interrupt. It holds a core under traffic, as
+  busy spinning does, and gives it back when the traffic stops. Use it with `NapIdLoadBalancer` and one IO thread per RX
+  queue. It needs Linux 6.9 and `--add-opens java.base/sun.nio.ch=ALL-UNNAMED`; without them it logs a warning and waits
+  normally.
+- **`NapIdLoadBalancer.getPinningInstance()` pins each IO thread to the CPU that takes its RX queue's interrupts**, and
+  follows them when they move. You no longer have to find out which worker serves which queue. It needs
+  `ioWorkersRebalanceInterval` and Linux 6.8, and logs each change. `getInstance()` still leaves the threads where they are,
+  and is the one to use with `BusyPollSelectStrategy`.
+- **A load balancer of your own can pin IO threads too**, by implementing `IOWorkerLoadBalancer.pinsIOWorkers` and
+  `selectCpus`. Existing ones need no change.
+- **`NapIdLoadBalancer` warns when a group has more IO threads than its network adapters have RX queues**, since the extra
+  threads stay without sessions.
+- **The documentation has its own site, <https://betty.lolaf.org/>**, with a page per topic. The README is now an
+  introduction.
+
 ### Changed
 
 - **The `-XX:AutoBoxCacheMax` warning now says what to set it to.** It explains the cost, garbage made on the IO
@@ -20,6 +40,15 @@ matching `[x.y.z]:` link definition at the foot of the file.
 
 ### Fixed
 
+- **Security: `ServerSSLSettings.needClientAuth(true)` now refuses a client without a certificate.** It had no effect in
+  any earlier version: such a client completed the TLS handshake and was served. If you rely on client certificates,
+  upgrade, or call `engine.setNeedClientAuth(true)` in `engineSetupForSecureSession`. After upgrading, clients without a
+  certificate that used to connect are refused.
+- **`IOWorkerStats` are now collected at every interval.** They were collected once and then stopped without an error,
+  unless the group used `MinIOThreadLoadSessionLoadBalancer`.
+- **Turning `IOWorkerStats` off no longer disturbs `MinIOThreadLoadSessionLoadBalancer`.** `enableIOWorkerStats(false)`
+  also stopped the load measurement the balancer needs, for good. With this balancer, statistics that are off by default
+  are no longer called until you enable them.
 - **A listener's `onTask` is now called.** `IOEventsListener.onTask` lets an application decide how a task given to
   `IOSession.processTask` runs, such as handing it to another thread. An override was never called: the task always
   ran on the IO thread as the default does. A listener overriding `onTask` now runs every task of its sessions, so
@@ -219,6 +248,7 @@ depends on [ringos](https://github.com/lolaf-org/ringos) and SLF4J and nothing e
   not time an operation returns a constant and no clock call is made for it, so measurement is genuinely free when it
   is off. A receive timestamp is handed to `onRead` under its own setting.
 
+[0.9.7]: https://github.com/lolaf-org/betty/releases/tag/v0.9.7
 [0.9.6]: https://github.com/lolaf-org/betty/releases/tag/v0.9.6
 [0.9.5]: https://github.com/lolaf-org/betty/releases/tag/v0.9.5
 [0.9.4]: https://github.com/lolaf-org/betty/releases/tag/v0.9.4

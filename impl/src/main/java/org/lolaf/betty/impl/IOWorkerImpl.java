@@ -30,6 +30,7 @@ import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
 import org.lolaf.betty.api.settings.SSLSettings;
 import org.lolaf.betty.api.ss.SelectStrategy;
 import org.lolaf.betty.api.stats.IOWorkerStats;
+import org.lolaf.ringos.clib.CLibraryApi;
 import org.lolaf.ringos.idling.BackoffIdleStrategy;
 import org.lolaf.ringos.idling.RetryStrategy;
 import org.lolaf.ringos.rb.RingBuffer;
@@ -86,6 +87,7 @@ class IOWorkerImpl implements IOWorker {
     private final int commandsPerCycle;
     // only ever used under the pendingCommands lock, so by one thread at a time
     private final RetryStrategy commandsRetryStrategy;
+    private final IOThreadPinning ioThreadPinning;
     @Getter
     private Selector selector;
     private Selector optimizedSelector;
@@ -95,10 +97,12 @@ class IOWorkerImpl implements IOWorker {
     private long connectCpuTimeInNanos;
     private int selectedKeysCounter;
     private int pendingHandshakesCount;
-    private boolean enabledStatistics;
+    private volatile boolean enabledStatistics;
     private volatile boolean hasPendingCommands;
     private volatile boolean commandsClosed;
     private Runnable selectorWakeupIfNeeded;
+    // only ever used by the group's rebalancer thread
+    private Integer requestedCpu;
 
     IOWorkerImpl(String name, IOWorkersGroupSettings ioWorkersGroupSettings, IOWorkersGroupSettings.IOThreadGroup threadGroup) {
         this(name, ioWorkersGroupSettings, threadGroup, PENDING_COMMANDS_CAPACITY);
@@ -116,13 +120,14 @@ class IOWorkerImpl implements IOWorker {
         this.selectKeyConsumer = this::onSelectionKey;
         this.ioWorkerStatistics = ioWorkersGroupSettings.getIoWorkerStatisticsProvider().get(this);
         boolean loadBalancerRequiresLoadComputation = ioWorkersGroupSettings.getIoWorkerLoadBalancer().requiresIOWorkersLoadComputation();
-        this.enabledStatistics = ioWorkerStatistics.enabledByDefault() || loadBalancerRequiresLoadComputation;
+        this.enabledStatistics = ioWorkerStatistics.enabledByDefault();
         this.loadEma = loadBalancerRequiresLoadComputation
                 ? ExponentialMovingAverage.fromTimeWindow(ioWorkersGroupSettings.getWorkersLoadEMATimeWindow(), ioWorkerStatistics.getStatsResolution()) : null;
         this.statsTask = this::runStats;
         this.ioSessionRingBufferStates = new ConcurrentHashMap<>();
         this.pendingCommands = RingBufferFactory.build(RingBufferFactory.AccessType.SINGLE_CONSUMER_MULTI_PRODUCER, PENDING_COMMANDS_CAPACITY, IOWorkerCommand::new);
         this.commandsRetryStrategy = RetryStrategy.idlingWhile(new BackoffIdleStrategy(), () -> !commandsClosed);
+        this.ioThreadPinning = new IOThreadPinning(CLibraryApi::get);
         ioWorkerThread = threadGroup.getThreadFactory().newThread(this::runLoop);
         ioWorkerThread.setName(this.name);
         ioWorkerThread.setDaemon(true);
@@ -168,16 +173,27 @@ class IOWorkerImpl implements IOWorker {
             return;
         }
         enabledStatistics = enable;
-        // enable manually stats only if load EMA is not calculated, because iof calculated it cannot be unset
-        if (enabledStatistics && loadEma == null) {
+        if (isLoadMeasured()) {
+            // already collecting, and the load balancer needs it to go on
+            return;
+        }
+        if (enable) {
             resetStatsCounters();
             IOStatsScheduler.getInstance().register(statsTask, ioWorkerStatistics.getStatsResolution());
-        } else if (loadEma != null) {
+        } else {
             IOStatsScheduler.getInstance().unregister(statsTask);
         }
         synchronized (registeredSessions) {
-            registeredSessions.forEach(s -> s.onIOWorkerStatsEnabled(enabledStatistics));
+            registeredSessions.forEach(s -> s.onIOWorkerStatsEnabled(enable));
         }
+    }
+
+    private boolean isLoadMeasured() {
+        return loadEma != null;
+    }
+
+    private boolean isCollectingStatistics() {
+        return enabledStatistics || isLoadMeasured();
     }
 
     private void resetStatsCounters() {
@@ -204,7 +220,7 @@ class IOWorkerImpl implements IOWorker {
             throw new StartStopException(ex);
         }
         ioWorkerThread.start();
-        if (enabledStatistics) {
+        if (isCollectingStatistics()) {
             resetStatsCounters();
             IOStatsScheduler.getInstance().register(statsTask, ioWorkerStatistics.getStatsResolution());
         }
@@ -232,7 +248,7 @@ class IOWorkerImpl implements IOWorker {
         if (!running.getAndSet(false)) {
             return this;
         }
-        if (enabledStatistics) {
+        if (isCollectingStatistics()) {
             IOStatsScheduler.getInstance().unregister(statsTask);
         }
         if (selectorWakeupIfNeeded != null) {
@@ -318,6 +334,27 @@ class IOWorkerImpl implements IOWorker {
         return true;
     }
 
+    /**
+     * Has the IO thread move itself to a CPU, unless that is what was last asked.
+     *
+     * @param cpu the CPU to run on, or null for the CPUs the thread started with
+     */
+    void requestCpu(Integer cpu) {
+        if (!Objects.equals(cpu, requestedCpu) && submitPinning(cpu)) {
+            requestedCpu = cpu;
+        }
+    }
+
+    private boolean submitPinning(Integer cpu) {
+        synchronized (pendingCommands) {
+            if (commandsClosed || !pendingCommands.offerRetrying(IOWorkerCommand::translatePinning, cpu, commandsRetryStrategy())) {
+                return false;
+            }
+        }
+        signalPendingCommands();
+        return true;
+    }
+
     private boolean submitRegistration(boolean clientSession, SocketChannel socket, BaseBuilder baseBuilder) {
         synchronized (pendingCommands) {
             if (commandsClosed || !pendingCommands.offerRetrying(IOWorkerCommand::translateRegistration, clientSession, socket, baseBuilder, commandsRetryStrategy())) {
@@ -371,6 +408,9 @@ class IOWorkerImpl implements IOWorker {
                 case DISCONNECT:
                     handleDisconnect(cmd);
                     break;
+                case PIN:
+                    ioThreadPinning.pinTo(cmd.cpu);
+                    break;
                 default:
                     throw new IllegalStateException("Unhandled command " + cmd.type);
             }
@@ -406,6 +446,8 @@ class IOWorkerImpl implements IOWorker {
                 case DISCONNECT:
                     // the session is still registered here: stopRegisteredSessions closes it next
                     cmd.disconnection.countDown();
+                    break;
+                case PIN:
                     break;
                 default:
                     throw new IllegalStateException("Unhandled command " + cmd.type);
@@ -568,6 +610,7 @@ class IOWorkerImpl implements IOWorker {
     }
 
     private void runStats() {
+        IOWorkerStats reportedStatistics = enabledStatistics ? ioWorkerStatistics : IOWorkerStats.VoidIOWorkerStats.getInstance();
         synchronized (registeredSessions) {
             AtomicLong totalCpuTimeTakenInNanos = new AtomicLong();
             registeredSessions.forEach(s -> {
@@ -577,33 +620,35 @@ class IOWorkerImpl implements IOWorker {
                 long localConnectCpuTime = connectCpuTimeInNanos;
                 int localSelectedKeysCounter = selectedKeysCounter;
                 resetStatsCounters();
-                ioWorkerStatistics.onStatsCollectionStart(this, statsTime);
+                reportedStatistics.onStatsCollectionStart(this, statsTime);
                 IOSessionImpl.CpuTimeStats transferTo = s.onIOWorkerStats(new IOSessionImpl.CpuTimeStats());
-                ioWorkerStatistics.onReadCPUTimeTaken(this, s, transferTo.getReadCpuTimeInNanos());
-                ioWorkerStatistics.onWriteCPUTimeTaken(this, s, transferTo.getWriteCpuTimeInNanos());
-                ioWorkerStatistics.onTasksCPUTimeTaken(this, s, transferTo.getTasksCpuTimeInNanos());
-                ioWorkerStatistics.onAcceptCPUTimeTaken(this, localAcceptCpuTime);
-                ioWorkerStatistics.onConnectCPUTimeTaken(this, localConnectCpuTime);
-                ioWorkerStatistics.onSelectedKeysCount(this, localSelectedKeysCounter);
+                reportedStatistics.onReadCPUTimeTaken(this, s, transferTo.getReadCpuTimeInNanos());
+                reportedStatistics.onWriteCPUTimeTaken(this, s, transferTo.getWriteCpuTimeInNanos());
+                reportedStatistics.onTasksCPUTimeTaken(this, s, transferTo.getTasksCpuTimeInNanos());
+                reportedStatistics.onAcceptCPUTimeTaken(this, localAcceptCpuTime);
+                reportedStatistics.onConnectCPUTimeTaken(this, localConnectCpuTime);
+                reportedStatistics.onSelectedKeysCount(this, localSelectedKeysCounter);
                 RingBufferStates ioSessionRingBufferState = ioSessionRingBufferStates.get(s);
                 if (ioSessionRingBufferState != null) {
                     if (ioSessionRingBufferState.getWritesBufferFull().getAndSet(false)) {
-                        ioWorkerStatistics.onSessionWritesRingBufferFull(this, s);
+                        reportedStatistics.onSessionWritesRingBufferFull(this, s);
                     }
                     if (ioSessionRingBufferState.getTasksBufferFull().getAndSet(false)) {
-                        ioWorkerStatistics.onSessionTasksRingBufferFull(this, s);
+                        reportedStatistics.onSessionTasksRingBufferFull(this, s);
                     }
                 }
-                if (loadEma != null) {
+                if (isLoadMeasured()) {
                     totalCpuTimeTakenInNanos.getAndAdd(localAcceptCpuTime
                             + localConnectCpuTime
                             + transferTo.getReadCpuTimeInNanos()
                             + transferTo.getWriteCpuTimeInNanos()
                             + transferTo.getTasksCpuTimeInNanos());
                 }
-                ioWorkerStatistics.onStatsCollectionEnd(this);
+                reportedStatistics.onStatsCollectionEnd(this);
             });
-            loadEma.update(TimeUnit.NANOSECONDS.toMicros(totalCpuTimeTakenInNanos.get()));
+            if (isLoadMeasured()) {
+                loadEma.update(TimeUnit.NANOSECONDS.toMicros(totalCpuTimeTakenInNanos.get()));
+            }
         }
     }
 
@@ -796,7 +841,7 @@ class IOWorkerImpl implements IOWorker {
         if (handOffTarget != null) {
             ((SecureIOSession) ioSession).handOffAfterHandshake(handOffTarget);
         }
-        if (enabledStatistics) {
+        if (isCollectingStatistics()) {
             ioSession.onIOWorkerStatsEnabled(true);
         }
         try {
@@ -865,7 +910,7 @@ class IOWorkerImpl implements IOWorker {
     }
 
     private enum CommandType {
-        REGISTER, CONNECT, DETACH, ATTACH, DISCONNECT
+        REGISTER, CONNECT, DETACH, ATTACH, DISCONNECT, PIN
     }
 
     @Value
@@ -885,6 +930,12 @@ class IOWorkerImpl implements IOWorker {
         private SocketChannel socket;
         private InetSocketAddress address;
         private BaseBuilder baseBuilder;
+        private Integer cpu;
+
+        void translatePinning(Integer cpu) {
+            this.type = CommandType.PIN;
+            this.cpu = cpu;
+        }
 
         void translateMigration(CommandType type, IOWorkerImpl otherWorker, IOSessionImpl session, CompletableFuture<Void> resultFuture) {
             this.type = type;
@@ -922,6 +973,7 @@ class IOWorkerImpl implements IOWorker {
             socket = null;
             address = null;
             baseBuilder = null;
+            cpu = null;
         }
     }
 }

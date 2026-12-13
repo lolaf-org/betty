@@ -23,6 +23,7 @@ import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
 
 import java.nio.channels.NetworkChannel;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Strategy for assigning IO sessions to {@link IOWorker} threads within an
@@ -84,6 +85,26 @@ public interface IOWorkerLoadBalancer {
      */
     default List<SessionMove> rebalance(IOWorker[] ioWorkers) {
         return List.of();
+    }
+
+    /**
+     * Whether {@link #selectCpus(IOWorker[])} is worth calling. The group then runs its periodic pass even with a single
+     * worker, and warns when no {@link IOWorkersGroupSettings#getIoWorkersRebalanceInterval()} is configured.
+     *
+     * @return true to have the group pin its workers; false, the default, leaves them where the operator put them
+     */
+    default boolean pinsIOWorkers() {
+        return false;
+    }
+
+    /**
+     * Picks the CPU each worker's IO thread should run on, called after the moves of every rebalance pass.
+     *
+     * @param ioWorkers all workers in the group, in start order
+     * @return the CPU of each worker to pin, by its Linux number; a worker left out gets back the CPUs it started with
+     */
+    default Map<IOWorker, Integer> selectCpus(IOWorker[] ioWorkers) {
+        return Map.of();
     }
 
     /**

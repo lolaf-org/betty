@@ -1,0 +1,34 @@
+name: docs
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Git ref to build the docs from, such as the release tag'
+        required: true
+        type: string
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.site.outputs.page-url }}
+    steps:
+      - id: site
+        uses: lolaf-org/workflows/docs-site@v2.1.0
+        with:
+          ref: ${{ inputs.ref }}

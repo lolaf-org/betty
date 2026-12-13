@@ -27,11 +27,12 @@ import lombok.experimental.SuperBuilder;
 public class ServerSSLSettings extends SSLSettings {
 
     /**
-     * Flag for needing client auth (cert mandatory or ssl handhake will fail)
+     * Requires a certificate from the client: without one the TLS handshake fails. Takes precedence over
+     * {@link #wantClientAuth}.
      */
     private final boolean needClientAuth;
     /**
-     * Flag for wanting client auth (cert not mandatory)
+     * Asks the client for a certificate, and accepts it without one.
      */
     private final boolean wantClientAuth;
 

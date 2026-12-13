@@ -39,6 +39,11 @@
         </dependency>
         <dependency>
             <groupId>org.lolaf.ringos</groupId>
+            <artifactId>ringos-clib</artifactId>
+            <version>${ringos.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.lolaf.ringos</groupId>
             <artifactId>ringos-unsafe-operations-api</artifactId>
             <version>${ringos.version}</version>
         </dependency>
@@ -58,5 +63,25 @@
             <version>${ringos.version}</version>
             <scope>runtime</scope>
         </dependency>
+        <dependency>
+            <groupId>com.github.valfirst</groupId>
+            <artifactId>slf4j-test</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <classpathDependencyExcludes>
+                        <!-- every module inherits it, and slf4j only takes one provider -->
+                        <classpathDependencyExclude>org.slf4j:slf4j-simple</classpathDependencyExclude>
+                    </classpathDependencyExcludes>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
 </project>

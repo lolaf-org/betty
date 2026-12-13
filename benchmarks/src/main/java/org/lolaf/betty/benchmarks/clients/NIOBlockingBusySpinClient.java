@@ -19,7 +19,7 @@ import org.lolaf.betty.benchmarks.impl.AbstractClientBenchmark;
 import org.lolaf.betty.benchmarks.impl.BenchmarkServer;
 import org.lolaf.betty.benchmarks.impl.ClientSettings;
 import lombok.extern.slf4j.Slf4j;
-import net.openhft.affinity.Affinity;
+import org.lolaf.betty.benchmarks.CorePinning;
 import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.State;
 
@@ -54,7 +54,7 @@ public class NIOBlockingBusySpinClient extends AbstractClientBenchmark {
         }
         Thread clientRunner = new Thread(() -> {
             log.info("Setting IO core affinity to core " + IO_THREAD_CORE_AFFINITY);
-            Affinity.setAffinity(AbstractClientBenchmark.IO_THREAD_CORE_AFFINITY);
+            CorePinning.pinCurrentThreadTo(AbstractClientBenchmark.IO_THREAD_CORE_AFFINITY);
             ByteBuffer in = ByteBuffer.allocateDirect(READ_BUFFER_SIZE);
             ByteBuffer out = ByteBuffer.allocateDirect(IO_WRITE_BUFFER_SIZE);
             int size;
