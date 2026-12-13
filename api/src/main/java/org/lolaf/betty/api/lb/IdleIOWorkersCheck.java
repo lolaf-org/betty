@@ -23,11 +23,13 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.channels.NetworkChannel;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
@@ -39,11 +41,11 @@ import java.util.function.Function;
 final class IdleIOWorkersCheck {
 
     private final Function<InetAddress, Optional<NetworkAdapter>> adapterOwning;
-    private final Map<String, GroupAdapters> adaptersByFirstWorker;
+    private final Map<IOWorker, GroupAdapters> adaptersByFirstWorker;
 
     IdleIOWorkersCheck(Function<InetAddress, Optional<NetworkAdapter>> adapterOwning) {
         this.adapterOwning = adapterOwning;
-        this.adaptersByFirstWorker = new ConcurrentHashMap<>();
+        this.adaptersByFirstWorker = Collections.synchronizedMap(new WeakHashMap<>());
     }
 
     /**
@@ -52,7 +54,7 @@ final class IdleIOWorkersCheck {
     void onChannel(NetworkChannel channel, IOWorker[] ioWorkers) throws IOException {
         SocketAddress localAddress = channel.getLocalAddress();
         if (localAddress instanceof InetSocketAddress) {
-            adaptersByFirstWorker.computeIfAbsent(ioWorkers[0].getName(), firstWorker -> new GroupAdapters())
+            adaptersByFirstWorker.computeIfAbsent(ioWorkers[0], firstWorker -> new GroupAdapters())
                     .onLocalAddress(((InetSocketAddress) localAddress).getAddress(), ioWorkers);
         }
     }

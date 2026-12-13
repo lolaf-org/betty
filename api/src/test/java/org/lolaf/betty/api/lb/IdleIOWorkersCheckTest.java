@@ -131,4 +131,14 @@ class IdleIOWorkersCheckTest {
 
         assertThat(warnings()).isEmpty();
     }
+
+    @Test
+    void warnsAboutAGroupThatHasTheIdOfAnother() throws IOException {
+        check.onChannel(channelOn(FIRST_ADDRESS), workers("default", 2));
+        assertThat(warnings()).isEmpty();
+
+        check.onChannel(channelOn(FIRST_ADDRESS), workers("default", 4));
+
+        assertThat(warnings()).singleElement().asString().contains("4 IO threads");
+    }
 }

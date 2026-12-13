@@ -107,13 +107,34 @@ class IOWorkersGroupPinningTest extends AbstractTest {
     void asksAgainForARefusedCpuUntilItIsGiven() throws IOException {
         loadBalancer.cpu = 1;
         try (MockedConstruction<IOThreadPinning> pinnings = mockConstruction(IOThreadPinning.class,
-                (pinning, context) -> when(pinning.pinTo(1)).thenReturn(false, false, true))) {
+                (pinning, context) -> when(pinning.pinTo(1)).thenReturn(null, null, 1))) {
             startServer(REBALANCE_INTERVAL);
 
             try (Socket ignored = new Socket("localhost", port)) {
                 IOThreadPinning pinning = pinnings.constructed().get(0);
                 verify(pinning, timeout(10_000).times(3)).pinTo(1);
                 verify(pinning, Mockito.after(10 * REBALANCE_INTERVAL.toMillis()).times(3)).pinTo(1);
+            }
+        }
+    }
+
+    @Test
+    void asksAgainToLeaveACpuUntilItDoes() throws IOException {
+        loadBalancer.cpu = 1;
+        try (MockedConstruction<IOThreadPinning> pinnings = mockConstruction(IOThreadPinning.class, (pinning, context) -> {
+            when(pinning.pinTo(1)).thenReturn(1);
+            when(pinning.pinTo(null)).thenReturn(1, 1, null);
+        })) {
+            startServer(REBALANCE_INTERVAL);
+
+            try (Socket ignored = new Socket("localhost", port)) {
+                IOThreadPinning pinning = pinnings.constructed().get(0);
+                verify(pinning, timeout(10_000)).pinTo(1);
+
+                loadBalancer.cpu = null;
+
+                verify(pinning, timeout(10_000).times(3)).pinTo(null);
+                verify(pinning, Mockito.after(10 * REBALANCE_INTERVAL.toMillis()).times(3)).pinTo(null);
             }
         }
     }

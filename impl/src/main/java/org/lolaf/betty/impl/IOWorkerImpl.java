@@ -345,7 +345,7 @@ class IOWorkerImpl implements IOWorker {
         if (Objects.equals(cpu, previousCpu)) {
             return;
         }
-        // before submitting: the IO thread clears it when the CPU is refused
+        // before submitting: the IO thread corrects it when the CPU is refused
         requestedCpu.set(cpu);
         if (!submitPinning(cpu)) {
             requestedCpu.set(previousCpu);
@@ -416,9 +416,7 @@ class IOWorkerImpl implements IOWorker {
                     handleDisconnect(cmd);
                     break;
                 case PIN:
-                    if (!ioThreadPinning.pinTo(cmd.cpu)) {
-                        requestedCpu.compareAndSet(cmd.cpu, null);
-                    }
+                    requestedCpu.compareAndSet(cmd.cpu, ioThreadPinning.pinTo(cmd.cpu));
                     break;
                 default:
                     throw new IllegalStateException("Unhandled command " + cmd.type);
