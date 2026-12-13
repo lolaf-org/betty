@@ -18,6 +18,14 @@ matching `[x.y.z]:` link definition at the foot of the file.
   busy spinning does, and gives it back when the traffic stops. Use it with `NapIdLoadBalancer` and one IO thread per RX
   queue. It needs Linux 6.9 and `--add-opens java.base/sun.nio.ch=ALL-UNNAMED`; without them it logs a warning and waits
   normally.
+- **`NapIdLoadBalancer.getPinningInstance()` pins each IO thread to the CPU that takes its RX queue's interrupts**, and
+  follows them when they move. You no longer have to find out which worker serves which queue. It needs
+  `ioWorkersRebalanceInterval` and Linux 6.8, and logs each change. `getInstance()` still leaves the threads where they are,
+  and is the one to use with `BusyPollSelectStrategy`.
+- **A load balancer of your own can pin IO threads too**, by implementing `IOWorkerLoadBalancer.pinsIOWorkers` and
+  `selectCpus`. Existing ones need no change.
+- **`NapIdLoadBalancer` warns when a group has more IO threads than its network adapters have RX queues**, since the extra
+  threads stay without sessions.
 
 ### Changed
 

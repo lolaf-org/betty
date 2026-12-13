@@ -18,26 +18,33 @@ package org.lolaf.betty.api.lb;
 import org.lolaf.betty.api.io.IOSession;
 import org.lolaf.betty.api.io.IOWorker;
 import org.lolaf.betty.api.io.IOWorkerLoadBalancer;
+import org.lolaf.ringos.clib.RxQueues;
 import jdk.net.ExtendedSocketOptions;
-import lombok.AccessLevel;
-import lombok.NoArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.net.InetAddress;
 import java.net.SocketOption;
 import java.nio.channels.NetworkChannel;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.Set;
+import java.util.function.Function;
+import java.util.function.IntFunction;
 import java.util.stream.Stream;
 
 /**
  * NIC-aware {@link IOWorkerLoadBalancer} that groups the sessions fed by the same NIC RX queue onto the
  * same {@link IOWorker}, using the kernel's NAPI ID from {@code ExtendedSocketOptions.SO_INCOMING_NAPI_ID}.
  * Their inbound packets are then handed to one IO thread instead of being scattered across workers, so the
- * queue's softirq context has a single consumer. Landing that thread on the CPU serving the queue's IRQ is
- * an operator decision: pin the workers, because the NAPI ID names a queue and says nothing about a CPU.
+ * queue's softirq context has a single consumer. Use at most one worker per RX queue: the others stay without
+ * sessions, which is logged as a warning.
  *
  * <p><b>Placement.</b> {@link #selectIOWorker(NetworkChannel, IOWorker[])} reads {@code SO_INCOMING_NAPI_ID}
  * and resolves it through a slot registry — each distinct NAPI ID takes the next slot on first sight, and
@@ -53,30 +60,57 @@ import java.util.stream.Stream;
  * up initial placements that landed on the fallback worker and following any NIC-side rebalancing of RX
  * queues over the session's lifetime.
  *
+ * <p><b>Pinning.</b> {@link #getPinningInstance()} also moves each worker to the CPU taking its queue's interrupts, and
+ * follows an interrupt that moves. It needs {@code ioWorkersRebalanceInterval}, since it does so after each rebalance, and
+ * Linux 6.8. Two workers are never given the same CPU: when the interrupts of their queues share one, they stay unpinned
+ * and a warning is logged. A thread started from a pinned IO thread inherits its CPU.
+ *
  * <p><b>Requirements.</b> JDK 15+ for {@code ExtendedSocketOptions.SO_INCOMING_NAPI_ID}, and a Linux kernel
  * and driver that expose NAPI IDs. Loopback reports {@code 0}, so over loopback this balancer only ever
  * uses its fallback.
  *
- * <p>Singleton — obtain via {@link #getInstance()}. The slot registry is shared deliberately, so an RX queue
- * keeps one slot across every worker group in the JVM.
+ * <p>Obtain it via {@link #getInstance()} or {@link #getPinningInstance()}. The slot registry is shared deliberately, so
+ * an RX queue keeps one slot across every worker group in the JVM.
  */
 @Slf4j
-@NoArgsConstructor(access = AccessLevel.PRIVATE)
 public final class NapIdLoadBalancer implements IOWorkerLoadBalancer {
 
     private static final SocketOption<Integer> NAPID_SO = getNapIdSo();
     private static final MinRegisteredSessionLoadBalancer FALLBACK = MinRegisteredSessionLoadBalancer.getInstance();
-    private static final NapIdLoadBalancer INSTANCE = new NapIdLoadBalancer();
+    private static final RxQueueSlots SLOTS = new RxQueueSlots();
+    private static final NapIdLoadBalancer INSTANCE = new NapIdLoadBalancer(false, SLOTS, RxQueues::cpuOf, NetworkAdapter::owning);
+    private static final NapIdLoadBalancer PINNING_INSTANCE = new NapIdLoadBalancer(true, SLOTS, RxQueues::cpuOf, NetworkAdapter::owning);
 
-    private volatile int[] napIdsBySlot = new int[0];
+    private final boolean pinning;
+    private final RxQueueSlots slots;
+    private final RxQueueCpus rxQueueCpus;
+    private final IdleIOWorkersCheck idleIOWorkersCheck;
+
+    NapIdLoadBalancer(boolean pinning, RxQueueSlots slots, IntFunction<OptionalInt> cpuOfNapiId,
+                      Function<InetAddress, Optional<NetworkAdapter>> adapterOwning) {
+        this.pinning = pinning;
+        this.slots = slots;
+        this.rxQueueCpus = new RxQueueCpus(cpuOfNapiId);
+        this.idleIOWorkersCheck = new IdleIOWorkersCheck(adapterOwning);
+    }
 
     /**
-     * The shared instance; the slot registry it holds is shared deliberately.
+     * The shared instance that leaves the workers on the CPUs they started with.
      *
      * @return the singleton
      */
     public static NapIdLoadBalancer getInstance() {
         return INSTANCE;
+    }
+
+    /**
+     * The shared instance that also pins each worker to the CPU taking its RX queue's interrupts. Prefer
+     * {@link #getInstance()} with {@link org.lolaf.betty.api.ss.BusyPollSelectStrategy}, which barely uses them.
+     *
+     * @return the pinning singleton
+     */
+    public static NapIdLoadBalancer getPinningInstance() {
+        return PINNING_INSTANCE;
     }
 
     /**
@@ -134,6 +168,40 @@ public final class NapIdLoadBalancer implements IOWorkerLoadBalancer {
         return moves;
     }
 
+    @Override
+    public boolean pinsIOWorkers() {
+        return pinning;
+    }
+
+    @Override
+    public Map<IOWorker, Integer> selectCpus(IOWorker[] ioWorkers) {
+        return pinning ? rxQueueCpus.select(ioWorkers, napiIdsByWorker(ioWorkers)) : Map.of();
+    }
+
+    private Map<IOWorker, Set<Integer>> napiIdsByWorker(IOWorker[] ioWorkers) {
+        Map<IOWorker, Set<Integer>> napiIdsByWorker = new LinkedHashMap<>();
+        for (int i = 0; i < ioWorkers.length; i++) {
+            for (IOSession session : ioWorkers[i].getRegisteredSessions()) {
+                int napiId = napiIdOf(session);
+                boolean belongsToWorker = napiId != 0 && slots.slotOf(napiId) % ioWorkers.length == i;
+                if (belongsToWorker) {
+                    napiIdsByWorker.computeIfAbsent(ioWorkers[i], worker -> new HashSet<>()).add(napiId);
+                }
+            }
+        }
+        return napiIdsByWorker;
+    }
+
+    private static int napiIdOf(IOSession session) {
+        NetworkChannel channel = session.getNetworkChannel();
+        try {
+            return channel == null ? 0 : napIdOf(channel);
+        } catch (IOException e) {
+            log.debug("No NAPI ID for session {}, it is probably closed", session.getId(), e);
+            return 0;
+        }
+    }
+
     private int getIOWorkerArrayIndex(NetworkChannel networkChannel, IOWorker[] ioWorkers) {
         if (ioWorkers.length == 0) {
             return -1;
@@ -145,35 +213,13 @@ public final class NapIdLoadBalancer implements IOWorkerLoadBalancer {
                 log.debug("NAPI ID for channel {} is not yet assigned", networkChannel);
                 return -1;
             }
-            int slot = slotOf(napId);
+            idleIOWorkersCheck.onChannel(networkChannel, ioWorkers);
+            int slot = slots.slotOf(napId);
             log.debug("NetworkChannel {} has RX queue Id {} in slot {}", networkChannel, napId, slot);
             return slot % ioWorkers.length;
         } catch (IOException e) {
             log.error("Failed to retrieve SO_INCOMING_NAPI_ID", e);
             return -1;
         }
-    }
-
-    private int slotOf(int napId) {
-        int[] napIds = napIdsBySlot;
-        for (int slot = 0; slot < napIds.length; slot++) {
-            if (napIds[slot] == napId) {
-                return slot;
-            }
-        }
-        return registerSlot(napId);
-    }
-
-    private synchronized int registerSlot(int napId) {
-        int[] napIds = napIdsBySlot;
-        for (int slot = 0; slot < napIds.length; slot++) {
-            if (napIds[slot] == napId) {
-                return slot;
-            }
-        }
-        int[] grown = Arrays.copyOf(napIds, napIds.length + 1);
-        grown[napIds.length] = napId;
-        napIdsBySlot = grown;
-        return napIds.length;
     }
 }

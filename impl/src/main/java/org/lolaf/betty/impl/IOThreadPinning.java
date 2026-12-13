@@ -1,0 +1,64 @@
+/*
+ * Copyright © 2024-2026 Lolaf.org
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.lolaf.betty.impl;
+
+import lombok.extern.slf4j.Slf4j;
+import org.lolaf.ringos.clib.CLibrary;
+
+import java.util.BitSet;
+import java.util.function.Supplier;
+
+/**
+ * Moves one IO thread to a CPU and back to the CPUs it had. Only ever called by that thread: Linux applies an affinity to
+ * the thread asking for it.
+ */
+@Slf4j
+class IOThreadPinning {
+
+    private final Supplier<CLibrary> cLibrarySupplier;
+    private BitSet cpusBeforePinning;
+
+    /**
+     * @param cLibrarySupplier only called by the first pinning, so that an application that never pins loads no native code
+     */
+    IOThreadPinning(Supplier<CLibrary> cLibrarySupplier) {
+        this.cLibrarySupplier = cLibrarySupplier;
+        this.cpusBeforePinning = null;
+    }
+
+    /**
+     * @param cpu the CPU to run on, or null to get back the CPUs the thread had before it was first pinned
+     */
+    void pinTo(Integer cpu) {
+        CLibrary cLibrary = cLibrarySupplier.get();
+        String threadName = Thread.currentThread().getName();
+        if (cpusBeforePinning == null) {
+            BitSet currentCpus = cLibrary.getThreadAffinity();
+            if (currentCpus.isEmpty()) {
+                log.warn("IO thread {} cannot be pinned to CPU {}: this platform does not support it", threadName, cpu);
+                return;
+            }
+            cpusBeforePinning = currentCpus;
+        }
+        int errno = cpu == null ? cLibrary.setThreadAffinity(cpusBeforePinning) : cLibrary.setThreadAffinity(cpu.intValue());
+        Object cpus = cpu == null ? cpusBeforePinning : cpu;
+        if (errno == 0) {
+            log.info("IO thread {} now runs on CPU(s) {}", threadName, cpus);
+        } else {
+            log.warn("IO thread {} cannot be moved to CPU(s) {}, errno {}: is it allowed to this process?", threadName, cpus, errno);
+        }
+    }
+}

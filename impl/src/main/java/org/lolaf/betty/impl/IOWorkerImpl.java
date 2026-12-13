@@ -30,6 +30,7 @@ import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
 import org.lolaf.betty.api.settings.SSLSettings;
 import org.lolaf.betty.api.ss.SelectStrategy;
 import org.lolaf.betty.api.stats.IOWorkerStats;
+import org.lolaf.ringos.clib.CLibraryApi;
 import org.lolaf.ringos.idling.BackoffIdleStrategy;
 import org.lolaf.ringos.idling.RetryStrategy;
 import org.lolaf.ringos.rb.RingBuffer;
@@ -86,6 +87,7 @@ class IOWorkerImpl implements IOWorker {
     private final int commandsPerCycle;
     // only ever used under the pendingCommands lock, so by one thread at a time
     private final RetryStrategy commandsRetryStrategy;
+    private final IOThreadPinning ioThreadPinning;
     @Getter
     private Selector selector;
     private Selector optimizedSelector;
@@ -99,6 +101,8 @@ class IOWorkerImpl implements IOWorker {
     private volatile boolean hasPendingCommands;
     private volatile boolean commandsClosed;
     private Runnable selectorWakeupIfNeeded;
+    // only ever used by the group's rebalancer thread
+    private Integer requestedCpu;
 
     IOWorkerImpl(String name, IOWorkersGroupSettings ioWorkersGroupSettings, IOWorkersGroupSettings.IOThreadGroup threadGroup) {
         this(name, ioWorkersGroupSettings, threadGroup, PENDING_COMMANDS_CAPACITY);
@@ -123,6 +127,7 @@ class IOWorkerImpl implements IOWorker {
         this.ioSessionRingBufferStates = new ConcurrentHashMap<>();
         this.pendingCommands = RingBufferFactory.build(RingBufferFactory.AccessType.SINGLE_CONSUMER_MULTI_PRODUCER, PENDING_COMMANDS_CAPACITY, IOWorkerCommand::new);
         this.commandsRetryStrategy = RetryStrategy.idlingWhile(new BackoffIdleStrategy(), () -> !commandsClosed);
+        this.ioThreadPinning = new IOThreadPinning(CLibraryApi::get);
         ioWorkerThread = threadGroup.getThreadFactory().newThread(this::runLoop);
         ioWorkerThread.setName(this.name);
         ioWorkerThread.setDaemon(true);
@@ -329,6 +334,27 @@ class IOWorkerImpl implements IOWorker {
         return true;
     }
 
+    /**
+     * Has the IO thread move itself to a CPU, unless that is what was last asked.
+     *
+     * @param cpu the CPU to run on, or null for the CPUs the thread started with
+     */
+    void requestCpu(Integer cpu) {
+        if (!Objects.equals(cpu, requestedCpu) && submitPinning(cpu)) {
+            requestedCpu = cpu;
+        }
+    }
+
+    private boolean submitPinning(Integer cpu) {
+        synchronized (pendingCommands) {
+            if (commandsClosed || !pendingCommands.offerRetrying(IOWorkerCommand::translatePinning, cpu, commandsRetryStrategy())) {
+                return false;
+            }
+        }
+        signalPendingCommands();
+        return true;
+    }
+
     private boolean submitRegistration(boolean clientSession, SocketChannel socket, BaseBuilder baseBuilder) {
         synchronized (pendingCommands) {
             if (commandsClosed || !pendingCommands.offerRetrying(IOWorkerCommand::translateRegistration, clientSession, socket, baseBuilder, commandsRetryStrategy())) {
@@ -382,6 +408,9 @@ class IOWorkerImpl implements IOWorker {
                 case DISCONNECT:
                     handleDisconnect(cmd);
                     break;
+                case PIN:
+                    ioThreadPinning.pinTo(cmd.cpu);
+                    break;
                 default:
                     throw new IllegalStateException("Unhandled command " + cmd.type);
             }
@@ -417,6 +446,8 @@ class IOWorkerImpl implements IOWorker {
                 case DISCONNECT:
                     // the session is still registered here: stopRegisteredSessions closes it next
                     cmd.disconnection.countDown();
+                    break;
+                case PIN:
                     break;
                 default:
                     throw new IllegalStateException("Unhandled command " + cmd.type);
@@ -879,7 +910,7 @@ class IOWorkerImpl implements IOWorker {
     }
 
     private enum CommandType {
-        REGISTER, CONNECT, DETACH, ATTACH, DISCONNECT
+        REGISTER, CONNECT, DETACH, ATTACH, DISCONNECT, PIN
     }
 
     @Value
@@ -899,6 +930,12 @@ class IOWorkerImpl implements IOWorker {
         private SocketChannel socket;
         private InetSocketAddress address;
         private BaseBuilder baseBuilder;
+        private Integer cpu;
+
+        void translatePinning(Integer cpu) {
+            this.type = CommandType.PIN;
+            this.cpu = cpu;
+        }
 
         void translateMigration(CommandType type, IOWorkerImpl otherWorker, IOSessionImpl session, CompletableFuture<Void> resultFuture) {
             this.type = type;
@@ -936,6 +973,7 @@ class IOWorkerImpl implements IOWorker {
             socket = null;
             address = null;
             baseBuilder = null;
+            cpu = null;
         }
     }
 }

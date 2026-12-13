@@ -29,6 +29,7 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -98,11 +99,16 @@ class IOWorkersGroupImpl implements IOWorkersGroup {
     }
 
     private void startRebalanceSchedulerIfNeeded() {
-        if (ioWorkers.length < 2) {
+        boolean pinsIOWorkers = ioWorkersGroupSettings.getIoWorkerLoadBalancer().pinsIOWorkers();
+        if (ioWorkers.length < 2 && !pinsIOWorkers) {
             return;
         }
         Duration interval = ioWorkersGroupSettings.getIoWorkersRebalanceInterval();
         if (interval == null || interval.isZero() || interval.isNegative()) {
+            if (pinsIOWorkers) {
+                log.warn("The load balancer of IO workers group '{}' pins its IO threads, but only does so when "
+                        + "ioWorkersRebalanceInterval is set: they stay unpinned", ioWorkersGroupSettings.getId());
+            }
             return;
         }
         rebalanceScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -124,19 +130,28 @@ class IOWorkersGroupImpl implements IOWorkersGroup {
                 return;
             }
             IOWorkerLoadBalancer lb = ioWorkersGroupSettings.getIoWorkerLoadBalancer();
-            List<IOWorkerLoadBalancer.SessionMove> moves = lb.rebalance(ioWorkers);
-            if (moves == null || moves.isEmpty()) {
-                return;
-            }
-            for (IOWorkerLoadBalancer.SessionMove move : moves) {
-                try {
-                    executeMove(move.getSession(), move.getTarget());
-                } catch (Exception ex) {
-                    log.error("Failed to execute session move {}", move, ex);
+            executeMoves(lb.rebalance(ioWorkers));
+            if (lb.pinsIOWorkers()) {
+                Map<IOWorker, Integer> cpus = lb.selectCpus(ioWorkers);
+                for (IOWorkerImpl ioWorker : ioWorkers) {
+                    ioWorker.requestCpu(cpus.get(ioWorker));
                 }
             }
         } catch (Throwable t) {
             log.error("Rebalance pass failed for group {}", ioWorkersGroupSettings.getId(), t);
+        }
+    }
+
+    private void executeMoves(List<IOWorkerLoadBalancer.SessionMove> moves) {
+        if (moves == null) {
+            return;
+        }
+        for (IOWorkerLoadBalancer.SessionMove move : moves) {
+            try {
+                executeMove(move.getSession(), move.getTarget());
+            } catch (Exception ex) {
+                log.error("Failed to execute session move {}", move, ex);
+            }
         }
     }
 
