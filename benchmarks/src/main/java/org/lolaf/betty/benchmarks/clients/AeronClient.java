@@ -21,7 +21,6 @@ import io.aeron.driver.ThreadingMode;
 import io.aeron.logbuffer.ControlledFragmentHandler;
 import io.aeron.logbuffer.Header;
 import org.lolaf.betty.benchmarks.impl.AbstractClientBenchmark;
-import org.lolaf.betty.benchmarks.impl.ClientSelectorSettings;
 import org.lolaf.betty.benchmarks.impl.ClientSettings;
 import io.netty.util.internal.shaded.org.jctools.queues.MessagePassingQueue;
 import lombok.extern.slf4j.Slf4j;
@@ -74,16 +73,13 @@ public class AeronClient extends AbstractClientBenchmark {
 
     @Override
     public void setup() {
-        if (getClientSelectorSettings().equals(ClientSelectorSettings.JDK_EPOLL) && getClientSettings().equals(ClientSettings.STOCK)) {
-            throw new IllegalStateException("Not supported");
-        }
-        if (getClientSelectorSettings().equals(ClientSelectorSettings.JDK_EPOLL) && getClientSettings().equals(ClientSettings.LOW_LATENCY)) {
+        if (!isSupported(getClientSettings())) {
             throw new IllegalStateException("Not supported");
         }
         if (getClientSettings().equals(ClientSettings.STOCK)) {
             idleStrategyProvider = BackoffIdleStrategy::new;
         }
-        if (getClientSettings().equals(ClientSettings.LOW_LATENCY)) {
+        if (getClientSettings().equals(ClientSettings.BUSY_SPIN)) {
             idleStrategyProvider = BusySpinIdleStrategy::new;
         }
         AtomicInteger ioCoreAffinityStart = new AtomicInteger(IO_THREAD_CORE_AFFINITY);
@@ -194,7 +190,7 @@ public class AeronClient extends AbstractClientBenchmark {
 
     @Override
     public boolean isSupported(ClientSettings settings) {
-        return true;
+        return !settings.equals(ClientSettings.BUSY_POLL);
     }
 
     @Override

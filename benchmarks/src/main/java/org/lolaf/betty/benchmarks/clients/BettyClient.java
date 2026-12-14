@@ -23,6 +23,7 @@ import org.lolaf.betty.api.io.IOSession;
 import org.lolaf.betty.api.settings.IOBufferPoolSettings;
 import org.lolaf.betty.api.settings.IOSettings;
 import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
+import org.lolaf.betty.api.ss.BusyPollSelectStrategy;
 import org.lolaf.betty.api.ss.IdleStrategySelectStrategy;
 import org.lolaf.betty.api.ss.SelectStrategy;
 import org.lolaf.betty.api.ss.WakeupSelectStrategy;
@@ -58,8 +59,14 @@ public class BettyClient extends AbstractClientBenchmark {
     boolean orderedWrites;
 
     private static SelectStrategy getSelectStrategy(ClientSettings clientSettings) {
-        return clientSettings.equals(ClientSettings.LOW_LATENCY)
-                ? new IdleStrategySelectStrategy(BusySpinIdleStrategy::getInstance) : new WakeupSelectStrategy(1);
+        switch (clientSettings) {
+            case BUSY_SPIN:
+                return new IdleStrategySelectStrategy(BusySpinIdleStrategy::getInstance);
+            case BUSY_POLL:
+                return new BusyPollSelectStrategy();
+            default:
+                return new WakeupSelectStrategy(1);
+        }
     }
 
     private boolean readMessage(IOSession session, ByteBuffer message, long localReceiveTimeInNanos) {

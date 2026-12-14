@@ -18,5 +18,6 @@ package org.lolaf.betty.benchmarks.impl;
 public enum ClientSettings {
 
     STOCK,
-    LOW_LATENCY;
+    BUSY_SPIN,
+    BUSY_POLL;
 }

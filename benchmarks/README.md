@@ -19,25 +19,27 @@ Eight clients run in each: `betty`, `netty`, `aeron`, `mina`, `jetty`, `asynchro
 `NIOBlockingBusySpin` / `NIONonBlockingBusySpin`, the last two being what the JDK gives you with no library at
 all, which is the number betty has to beat to be worth using.
 
-## The parameter matrix, and why a run can fail by design
+## The client settings, and why a run can fail by design
 
-Every client is parameterised twice, in `AbstractClientBenchmark`:
+Every client takes one parameter, `clientSettings`, declared in `AbstractClientBenchmark`: `STOCK`, `BUSY_SPIN` (busy-spinning
+selector, pinned IO thread) or `BUSY_POLL` (`BusyPollSelectStrategy`, betty only). The selector is the JDK's default, `epoll`
+on Linux.
 
-- `clientSettings`: `STOCK` or `LOW_LATENCY` (busy-spinning selector, pinned IO thread)
-- `clientSelectorSettings`: `JDK_STOCK` or `JDK_EPOLL`, set through `java.nio.channels.spi.SelectorProvider`
+**Over loopback `BUSY_POLL` can only match `STOCK`**: there is no network card to poll. Here it checks that the strategy costs
+nothing when it cannot help; [the two-host benchmark](#the-two-host-latency-benchmark) measures what it gains.
 
-**Not every client supports every combination, and an unsupported one throws in `@Setup` rather than being
+**Not every client supports every setting, and an unsupported one throws in `@Setup` rather than being
 skipped.** Only betty is written for all of them:
 
 | Client | Supported |
 |---|---|
-| `betty` | every combination |
+| `betty` | every setting |
 | `netty`, `mina`, `jetty`, `asynchronousSocketChannel` | `STOCK` only: Netty states its NIO transport does not support a busy-spin selector |
-| `NIOBlockingBusySpin` | `LOW_LATENCY` only |
-| `aeron` | `JDK_STOCK` only; it does not go through a JDK selector at all |
+| `NIOBlockingBusySpin` | `BUSY_SPIN` only |
+| `aeron` | `STOCK` and `BUSY_SPIN`; it does not go through a JDK selector at all |
 
-So run one benchmark and one parameter set at a time (`-p clientSettings=STOCK`) rather than the whole jar, unless
-errors in the log for the combinations that cannot exist are acceptable.
+So run one benchmark and one setting at a time (`-p clientSettings=STOCK`) rather than the whole jar, unless
+errors in the log for the unsupported settings are acceptable.
 
 ## The back-pressure benchmark
 
@@ -54,7 +56,7 @@ no.
 The consumer sets the floor, and what is worth reading is how much the writer adds to it, which is why the run is
 parameterised over `clientSettings` and not over the selector provider. A busy-spun selector notices the window
 reopening on its next pass; a blocking one has to be woken, so `STOCK` is where the cost of deferring a refused write
-shows up and `LOW_LATENCY` is where it mostly does not.
+shows up and `BUSY_SPIN` is where it mostly does not.
 
 ```bash
 java -jar target/benchmarks.jar -rf json -prof gc BackPressureBenchmark
@@ -63,7 +65,7 @@ java -jar target/benchmarks.jar -rf json -prof gc BackPressureBenchmark
 Run it before and after any change to `writeToSocket`, `continueWriteToSocket` or the write cycle around them.
 
 It needs more than the default single fork to say anything: at `-f 1 -i 3` one run came back 41.3 ± 26.4 ms, and at
-`-f 2 -i 5` the same build gave 40.4 ± 0.62 ms `STOCK` and 39.5 ± 0.39 ms `LOW_LATENCY`. So it resolves a couple of
+`-f 2 -i 5` the same build gave 40.4 ± 0.62 ms `STOCK` and 39.5 ± 0.39 ms `BUSY_SPIN`. So it resolves a couple of
 percent and no better: enough for a change that alters how often the writer waits for the selector, not for one that
 shaves instructions off the write path.
 
@@ -106,7 +108,7 @@ java -jar target/benchmarks.jar -f 2 -p orderedWrites=false,true ClientRTTBenchm
 ```
 
 On the run of this repository's own machine it cost 7.31 % of round-trip latency in `STOCK` and 3.35 % in
-`LOW_LATENCY` - the gap between them being the selector wakeup a busy-spun group does not pay - and nothing outside
+`BUSY_SPIN` - the gap between them being the selector wakeup a busy-spun group does not pay - and nothing outside
 the error bars on throughput, where 1024 messages leave in about two socket writes either way.
 
 ## Core affinity
@@ -137,4 +139,5 @@ java -jar target/benchmarks.jar -rf json -prof gc ClientRTTBenchmark -p clientSe
 ## Results
 
 [Performance](../docs/performance.md) has the results and what they show. The raw JSON of each run is in [`results`](results):
-drop a file on <https://jmh.morethan.io/> to read it.
+drop a file on <https://jmh.morethan.io/> to read it. Files up to 2026-11-14 call `BUSY_SPIN` by its former name,
+`LOW_LATENCY`, and have most clients twice: with the `poll` selector as `JDK_STOCK`, and with the default one as `JDK_EPOLL`.

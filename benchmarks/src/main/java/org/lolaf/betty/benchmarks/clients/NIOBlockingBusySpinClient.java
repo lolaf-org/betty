@@ -37,7 +37,7 @@ public class NIOBlockingBusySpinClient extends AbstractClientBenchmark {
 
     @Override
     public boolean isSupported(ClientSettings settings) {
-        return settings.equals(ClientSettings.LOW_LATENCY);
+        return settings.equals(ClientSettings.BUSY_SPIN);
     }
 
     void configureBlocking(SocketChannel channel) throws IOException {

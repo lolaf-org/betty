@@ -10,9 +10,10 @@ on your own hardware before relying on them: [how to run them](../benchmarks/REA
 ## Against other libraries
 
 JMH, run of 2026-09-12: JDK 21, one fork, one thread, 16-byte messages over loopback to a plain blocking echo server. *Alloc*
-is what one operation allocates, and `±` is JMH's 99.9 % confidence interval.
+is what one operation allocates, and `±` is JMH's 99.9 % confidence interval. These figures used the JDK's `poll` selector; with
+`epoll`, the default on Linux, the round trips were the same within the error bars.
 
-Betty runs in two configurations: `STOCK`, its defaults, and `LOW_LATENCY`, with a busy spinning IO thread pinned to a core.
+Betty runs in two configurations: `STOCK`, its defaults, and `BUSY_SPIN`, with a busy spinning IO thread pinned to a core.
 `NIOBlockingBusySpin` and `NIONonBlockingBusySpin` are small clients written by hand on the JDK alone: what a library must
 come close to.
 
@@ -22,10 +23,10 @@ One message out, then wait for its answer. Lower is better.
 
 | Client | Settings | µs/op | Alloc (B/op) |
 |---|---|---:|---:|
-| `aeron` | `LOW_LATENCY` | 6.86 ± 2.60 | 534.10 |
-| **`betty`** | **`LOW_LATENCY`** | **8.72 ± 0.57** | **0.070** |
-| `NIONonBlockingBusySpin` | `LOW_LATENCY` | 8.73 ± 1.13 | 0.008 |
-| `NIOBlockingBusySpin` | `LOW_LATENCY` | 10.93 ± 0.30 | 0.010 |
+| `aeron` | `BUSY_SPIN` | 6.86 ± 2.60 | 534.10 |
+| **`betty`** | **`BUSY_SPIN`** | **8.72 ± 0.57** | **0.070** |
+| `NIONonBlockingBusySpin` | `BUSY_SPIN` | 8.73 ± 1.13 | 0.008 |
+| `NIOBlockingBusySpin` | `BUSY_SPIN` | 10.93 ± 0.30 | 0.010 |
 | **`betty`** | **`STOCK`** | **11.63 ± 0.32** | **0.094** |
 | `netty` | `STOCK` | 11.93 ± 1.10 | 429.89 |
 | `asynchronousSocketChannel` | `STOCK` | 13.09 ± 12.07 | 165.57 |
@@ -39,12 +40,12 @@ One message out, then wait for its answer. Lower is better.
 
 | Client | Settings | Million messages/s | Alloc (B/op) |
 |---|---|---:|---:|
-| **`betty`** | **`LOW_LATENCY`** | **25.63 ± 0.44** | **0.00032** |
-| `NIOBlockingBusySpin` | `LOW_LATENCY` | 25.00 ± 0.17 | 0.00004 |
+| **`betty`** | **`BUSY_SPIN`** | **25.63 ± 0.44** | **0.00032** |
+| `NIOBlockingBusySpin` | `BUSY_SPIN` | 25.00 ± 0.17 | 0.00004 |
 | **`betty`** | **`STOCK`** | **24.99 ± 0.25** | **0.00032** |
-| `NIONonBlockingBusySpin` | `LOW_LATENCY` | 24.72 ± 0.44 | 0.00004 |
+| `NIONonBlockingBusySpin` | `BUSY_SPIN` | 24.72 ± 0.44 | 0.00004 |
 | `netty` | `STOCK` | 22.00 ± 4.54 | 0.84 |
-| `aeron` | `LOW_LATENCY` | 18.06 ± 5.65 | 4.33 |
+| `aeron` | `BUSY_SPIN` | 18.06 ± 5.65 | 4.33 |
 | `jetty` | `STOCK` | 13.13 ± 11.91 | 0.80 |
 | `aeron` | `STOCK` | 4.82 ± 1.21 | 0.00096 |
 | `mina` | `STOCK` | 3.70 ± 15.23 | 33.69 |
@@ -71,7 +72,7 @@ to read it.
 ### One order across threads
 
 `IOSettings.orderedWrites` queues the answers that a listener sends from the IO thread, instead of writing them at once. On
-the same benchmark that cost 7.3 % of round trip latency in `STOCK` and 3.4 % in `LOW_LATENCY`, and nothing measurable on
+the same benchmark that cost 7.3 % of round trip latency in `STOCK` and 3.4 % in `BUSY_SPIN`, and nothing measurable on
 throughput. See [the order of messages](threading-model.md#the-order-of-messages).
 
 ## The select strategies over a real network
