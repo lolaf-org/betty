@@ -14,8 +14,9 @@ Both benchmarks talk to `BenchmarkServer`, a plain blocking-socket echo server o
 | `ClientRTTBenchmark` | `AverageTime`, microseconds | send one message, wait for the ack: round-trip latency |
 | `ClientThroughputBenchmark` | `Throughput`, with `@OperationsPerInvocation` | 1024 messages of 16 bytes, acked as a batch |
 | `BackPressureBenchmark` | `AverageTime`, milliseconds | 4 MB handed to a session whose peer has stopped reading, timed until the last byte reaches the socket |
+| `ExternalThreadSendBenchmark` | `AverageTime`, nanoseconds | one message of 16 bytes queued by a thread other than the IO thread |
 
-Eight clients run in each: `betty`, `netty`, `aeron`, `mina`, `jetty`, `asynchronousSocketChannel`, and
+Eight clients run in each of the first two: `betty`, `netty`, `aeron`, `mina`, `jetty`, `asynchronousSocketChannel`, and
 `NIOBlockingBusySpin` / `NIONonBlockingBusySpin`, the last two being what the JDK gives you with no library at
 all, which is the number betty has to beat to be worth using.
 
@@ -110,6 +111,33 @@ java -jar target/benchmarks.jar -f 2 -p orderedWrites=false,true ClientRTTBenchm
 On the run of this repository's own machine it cost 7.31 % of round-trip latency in `STOCK` and 3.35 % in
 `BUSY_SPIN` - the gap between them being the selector wakeup a busy-spun group does not pay - and nothing outside
 the error bars on throughput, where 1024 messages leave in about two socket writes either way.
+
+## Comparing the ways to send
+
+`IOWriter` has several `send` methods, each with its own code from the caller to the socket. Run these before and after any change
+to them, to the session's queue or to the write cycle:
+
+| Sent from | Benchmark | Choice |
+|---|---|---|
+| The IO thread, straight to the socket | `ClientRTTBenchmark.betty`, `ClientThroughputBenchmark.betty1k16Bytes` | `-p sendMethod=BUFFER,CALLBACK,BUILDER` |
+| The IO thread, through the queue | the same two | and `-p orderedWrites=true` |
+| Another thread | `ExternalThreadSendBenchmark` | one method for each |
+
+`sendMethod` is `BUFFER` alone by default, as no other client has the choice. The `send` that returns a `CompletableFuture` is not
+measured: it allocates one by contract. `ExternalThreadSendBenchmark` times the calling thread only, so its score for a builder
+leaves out the buffer, borrowed and filled on the IO thread: compare a builder with itself, not with the two others.
+
+```bash
+CPUS=6-11,18-23
+SHORT="-f 5 -wi 3 -w 2s -i 3 -r 2s -prof gc -rf json"
+SEND="$SHORT -p clientSettings=BUSY_SPIN -p sendMethod=BUFFER,CALLBACK,BUILDER -p orderedWrites=false,true"
+taskset -c $CPUS java -jar target/benchmarks.jar $SEND -rff rtt.json ClientRTTBenchmark.betty
+taskset -c $CPUS java -jar target/benchmarks.jar $SEND -rff throughput.json ClientThroughputBenchmark.betty
+taskset -c $CPUS java -jar target/benchmarks.jar $SHORT -rff external.json ExternalThreadSendBenchmark
+```
+
+About 20 minutes in all: the code is warm after a few seconds, so the time goes to forks rather than to long iterations. Only
+`ExternalThreadSendBenchmark` also runs `STOCK`, as a send from the IO thread never wakes the selector.
 
 ## Core affinity
 

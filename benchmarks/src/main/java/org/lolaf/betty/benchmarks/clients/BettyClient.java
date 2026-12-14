@@ -20,6 +20,7 @@ import org.lolaf.betty.api.ClientBuilder;
 import org.lolaf.ringos.Deadline;
 import org.lolaf.betty.api.io.IOEventsListener;
 import org.lolaf.betty.api.io.IOSession;
+import org.lolaf.betty.api.io.IOWriter;
 import org.lolaf.betty.api.settings.IOBufferPoolSettings;
 import org.lolaf.betty.api.settings.IOSettings;
 import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
@@ -31,6 +32,7 @@ import org.lolaf.betty.api.stats.IOBufferPoolStats;
 import org.lolaf.betty.benchmarks.impl.AbstractClientBenchmark;
 import org.lolaf.betty.benchmarks.impl.BenchmarkServer;
 import org.lolaf.betty.benchmarks.impl.ClientSettings;
+import org.lolaf.betty.benchmarks.impl.SendMethod;
 import lombok.extern.slf4j.Slf4j;
 import org.lolaf.betty.benchmarks.CorePinning;
 import org.lolaf.ringos.idling.BusySpinIdleStrategy;
@@ -42,13 +44,21 @@ import org.openjdk.jmh.annotations.State;
 import java.net.StandardSocketOptions;
 import java.nio.ByteBuffer;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Map;
 
 @Slf4j
 @State(Scope.Benchmark)
 public class BettyClient extends AbstractClientBenchmark {
 
-    private final IOEventsListener ioEventsListener = this::readMessage;
+    private static final IOWriter.MessageSentCallback<Object> LOG_FAILURE = (message, sendingError, context) -> {
+        if (sendingError != null) {
+            log.error("Failed to send", sendingError);
+        }
+    };
+
+    private final FilledBufferBuilder[] builders;
+    private int nextBuilder;
     private Client client;
 
     /**
@@ -57,6 +67,18 @@ public class BettyClient extends AbstractClientBenchmark {
      */
     @Param({"false"})
     boolean orderedWrites;
+
+    /**
+     * One value by default, as no other client has these: pass {@code -p sendMethod=BUFFER,CALLBACK,BUILDER} to compare.
+     */
+    @Param({"BUFFER"})
+    SendMethod sendMethod;
+
+    public BettyClient() {
+        // more than the session can hold back, so that none is reused before it is written
+        this.builders = new FilledBufferBuilder[2 * IO_WRITE_BUFFER_POOL_SIZE];
+        Arrays.setAll(builders, i -> new FilledBufferBuilder());
+    }
 
     private static SelectStrategy getSelectStrategy(ClientSettings clientSettings) {
         switch (clientSettings) {
@@ -69,13 +91,32 @@ public class BettyClient extends AbstractClientBenchmark {
         }
     }
 
-    private boolean readMessage(IOSession session, ByteBuffer message, long localReceiveTimeInNanos) {
+    private static IOEventsListener getAnswerListener(SendMethod sendMethod, BettyClient client) {
+        switch (sendMethod) {
+            case CALLBACK:
+                return (session, message, localReceiveTimeInNanos) ->
+                        session.send(copyPackets(session, message), null, LOG_FAILURE, true);
+            case BUILDER:
+                return (session, message, localReceiveTimeInNanos) ->
+                        session.send(client.nextBuilderOf(copyPackets(session, message)), null, LOG_FAILURE);
+            default:
+                return (session, message, localReceiveTimeInNanos) -> session.send(copyPackets(session, message), true);
+        }
+    }
+
+    private static ByteBuffer copyPackets(IOSession session, ByteBuffer message) {
         ByteBuffer outBuffer = session.borrow(message.remaining());
         while (message.remaining() >= BenchmarkServer.PACKET_SIZE) {
             outBuffer.putLong(message.getLong()).putLong(message.getLong());
         }
-        session.send(outBuffer, true);
-        return message.remaining() == 0;
+        return outBuffer;
+    }
+
+    private FilledBufferBuilder nextBuilderOf(ByteBuffer filled) {
+        FilledBufferBuilder builder = builders[nextBuilder];
+        nextBuilder = (nextBuilder + 1) % builders.length;
+        builder.filled = filled;
+        return builder;
     }
 
     @Override
@@ -107,8 +148,28 @@ public class BettyClient extends AbstractClientBenchmark {
                                 .threadFactory(FastThreadLocalThreadWithAffinity::new)
                                 .selectStrategy(getSelectStrategy(clientSettings)).build())
                         .build().newInstance())
-                .ioEventsListener(ioEventsListener)
+                .ioEventsListener(getAnswerListener(sendMethod, this))
                 .build().newInstance().start();
+    }
+
+    private static final class FilledBufferBuilder implements IOWriter.ByteBufferBuilder {
+
+        private ByteBuffer filled;
+
+        @Override
+        public ByteBuffer build() {
+            return filled;
+        }
+
+        @Override
+        public boolean isPooledByteBuffer() {
+            return true;
+        }
+
+        @Override
+        public int getEstimatedByteBufferSize() {
+            return filled.position();
+        }
     }
 
     private static final class FastThreadLocalThreadWithAffinity extends FastThreadLocalThread {

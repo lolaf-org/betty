@@ -15,10 +15,12 @@
  */
 package org.lolaf.betty.benchmarks;
 
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.lolaf.betty.api.Client;
 import org.lolaf.betty.api.ClientBuilder;
 import org.lolaf.betty.api.io.IOSession;
+import org.lolaf.betty.api.io.IOWriter;
 import org.lolaf.betty.api.settings.IOBufferPoolSettings;
 import org.lolaf.betty.api.settings.IOSettings;
 import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
@@ -50,7 +52,8 @@ import java.util.concurrent.locks.LockSupport;
  * only answers reads, from its IO thread. Here each message crosses the session ring to the IO thread, so this is the
  * benchmark to run when changing how a send from an application thread is queued.
  *
- * <p>The score is the application thread's cost of one send: an invocation queues 1024 messages of 16 bytes into a ring
+ * <p>The score is the application thread's cost of one send, which for a builder leaves out the buffer, borrowed and filled on
+ * the IO thread: an invocation queues 1024 messages of 16 bytes into a ring
  * with room for all of them, and the wait for the peer to receive them is left out of the timing. Timing it as well
  * would measure the kernel, since the IO thread makes one {@code write} syscall per message, about 3 us on loopback.
  */
@@ -60,6 +63,7 @@ import java.util.concurrent.locks.LockSupport;
 @Fork(value = 1, jvmArgsPrepend = {
         "--add-opens", "java.base/sun.nio.ch=ALL-UNNAMED",
         "--add-opens", "java.base/jdk.internal.misc=ALL-UNNAMED",
+        "-XX:-RestrictContended", "-XX:ContendedPaddingWidth=64",
         "-Xmx8g", "-Xms8g"})
 @State(Scope.Benchmark)
 public class ExternalThreadSendBenchmark {
@@ -75,12 +79,19 @@ public class ExternalThreadSendBenchmark {
 
     private static final Deadline STOP_DEADLINE = Deadline.of(Duration.ofSeconds(1));
 
+    private static final IOWriter.MessageSentCallback<Object> LOG_FAILURE = (message, sendingError, context) -> {
+        if (sendingError != null) {
+            log.error("Failed to send", sendingError);
+        }
+    };
+
     @Param({"STOCK", "BUSY_SPIN"})
     ClientSettings clientSettings;
 
     private SinkServer sink;
     private Client client;
     private IOSession session;
+    private IOWriter.ByteBufferBuilder builder;
     private long bytesSent;
 
     @Setup
@@ -118,6 +129,7 @@ public class ExternalThreadSendBenchmark {
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
         }
         session = client.getIOSession();
+        builder = new PooledBufferBuilder(session);
     }
 
     @TearDown
@@ -144,10 +156,53 @@ public class ExternalThreadSendBenchmark {
         bytesSent += (long) MESSAGES_PER_INVOCATION * MESSAGE_SIZE;
     }
 
+    @Benchmark
+    @BenchmarkMode(Mode.AverageTime)
+    @OutputTimeUnit(TimeUnit.NANOSECONDS)
+    @OperationsPerInvocation(MESSAGES_PER_INVOCATION)
+    public void send16BytesWithACallbackFromAnApplicationThread() {
+        for (int message = 0; message < MESSAGES_PER_INVOCATION; message++) {
+            session.send(session.borrow(MESSAGE_SIZE).putLong(message).putLong(message), null, LOG_FAILURE, true);
+        }
+        bytesSent += (long) MESSAGES_PER_INVOCATION * MESSAGE_SIZE;
+    }
+
+    @Benchmark
+    @BenchmarkMode(Mode.AverageTime)
+    @OutputTimeUnit(TimeUnit.NANOSECONDS)
+    @OperationsPerInvocation(MESSAGES_PER_INVOCATION)
+    public void send16BytesWithABuilderFromAnApplicationThread() {
+        for (int message = 0; message < MESSAGES_PER_INVOCATION; message++) {
+            session.send(builder, null, LOG_FAILURE);
+        }
+        bytesSent += (long) MESSAGES_PER_INVOCATION * MESSAGE_SIZE;
+    }
+
     private static SelectStrategy selectStrategy(ClientSettings clientSettings) {
         return clientSettings == ClientSettings.BUSY_SPIN
                 ? new IdleStrategySelectStrategy(BusySpinIdleStrategy::getInstance)
                 : new WakeupSelectStrategy(1);
+    }
+
+    @RequiredArgsConstructor
+    private static final class PooledBufferBuilder implements IOWriter.ByteBufferBuilder {
+
+        private final IOSession session;
+
+        @Override
+        public ByteBuffer build() {
+            return session.borrow(MESSAGE_SIZE).putLong(MESSAGE_SIZE).putLong(MESSAGE_SIZE);
+        }
+
+        @Override
+        public boolean isPooledByteBuffer() {
+            return true;
+        }
+
+        @Override
+        public int getEstimatedByteBufferSize() {
+            return MESSAGE_SIZE;
+        }
     }
 
     private static final class PinnedIOThread extends FastThreadLocalThread {
