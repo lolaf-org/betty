@@ -38,7 +38,8 @@ final class WriteCallbacks {
 
     <C> void onSent(MessageSentCallback<C> messageSentCallback, C messageSendingContext,
                     ByteBuffer bufferOut, CompletableFuture<C> writeFuture, long localSendTimeInNanos) {
-        long methodCallStartTimeInNanos = session.getActiveIOStats().getTimeInNanos(IOStats.Operation.IO_EVENTS_LISTENER_ON_WRITE);
+        IOStats ioStats = session.getActiveIOStats();
+        long methodCallStartTimeInNanos = ioStats.getTimeInNanos(IOStats.Operation.IO_EVENTS_LISTENER_ON_WRITE);
         // whoever is handed the message has to walk it to read what was sent, track and restore afterwards the position and limits
         int position = bufferOut.position();
         int limit = bufferOut.limit();
@@ -53,8 +54,8 @@ final class WriteCallbacks {
         } catch (Exception processingException) {
             log.warn("Failed to process write callback on IO session {}", session.getId(), processingException);
         }
-        session.getActiveIOStats().onIOEventsListenerOnWriteCallback(session, messageSendingContext, methodCallStartTimeInNanos);
-        session.getActiveIOStats().onMessageSent(session, bufferOut, messageSendingContext, localSendTimeInNanos);
+        ioStats.onIOEventsListenerOnWriteCallback(session, messageSendingContext, methodCallStartTimeInNanos);
+        ioStats.onMessageSent(session, bufferOut, messageSendingContext, localSendTimeInNanos);
         bufferOut.limit(limit).position(position);
         releaseContext(messageSendingContext);
     }

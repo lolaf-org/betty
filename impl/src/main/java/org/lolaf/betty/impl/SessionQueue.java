@@ -81,6 +81,12 @@ final class SessionQueue {
         this.pendingWrite = new IOThreadRequest(0);
     }
 
+    private static void discardRemaining(ByteBuffer bufferOut) {
+        if (bufferOut != null) {
+            bufferOut.position(bufferOut.limit());
+        }
+    }
+
     private RetryStrategy getRetryStrategy(Runnable onQueueFull) {
         return new RetryStrategy() {
             private final BackoffIdleStrategy idleStrategy = new BackoffIdleStrategy();
@@ -174,12 +180,13 @@ final class SessionQueue {
     void writeNow(ByteBuffer message, MessageSentCallback<?> messageSentCallback, Object messageSendingContext,
                   CompletableFuture<?> writeFuture, boolean ioBufferPoolByteBuffer) {
         int bytesToEnqueue = message.position();
+        IOStats ioStats = session.getActiveIOStats();
         pendingWrite.translate(message, messageSentCallback, messageSendingContext, ioBufferPoolByteBuffer, writeFuture,
-                session.getActiveIOStats().getTimeInNanos(IOStats.Operation.IO_MESSAGE_WRITE), bytesToEnqueue);
+                ioStats.getTimeInNanos(IOStats.Operation.IO_MESSAGE_WRITE), bytesToEnqueue);
 
         writeWatermark.onEnqueued(message);
         try {
-            writeBufferOut(pendingWrite, false, session.getActiveIOStats().getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE));
+            writeBufferOut(pendingWrite, false, ioStats, ioStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE));
         } catch (IOException ex) {
             // writeBufferOut has told the caller already: send() is not declared to throw, so unlike the write
             // cycle this one has nowhere to rethrow it to, and the cleanup below is the whole of what is left
@@ -200,17 +207,18 @@ final class SessionQueue {
 
     void processPendingRequests() throws IOException {
         int maxWritableBytesCount = maxBytesCountPerWriteCycle;
+        IOStats ioStats = session.getActiveIOStats();
         if (isPendingWriteNotFullyWritten()) {
-            maxWritableBytesCount -= resumePendingWrite(session.getActiveIOStats().getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE));
+            maxWritableBytesCount -= resumePendingWrite(ioStats, ioStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE));
         }
         // nothing may be polled while a message is half out, whoever left it there: a request taken from the ring now
         // would put its bytes in the middle of that one
         while (canContinueProcessingIOThreadRequests(maxWritableBytesCount)
                 && ioThreadRequests.poll(localIOThreadWorkRequestConsumer)) {
             if (localIOThreadRequest.isIOWriteOperation()) {
-                maxWritableBytesCount -= processIOWriteOperationForRegularBuffer(session.getActiveIOStats().getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE));
+                maxWritableBytesCount -= processIOWriteOperationForRegularBuffer(ioStats, ioStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE));
             } else if (localIOThreadRequest.isIOWriteOperationWithByteBufferBuilder()) {
-                maxWritableBytesCount -= processIOWriteOperationForByteBufferBuilder(session.getActiveIOStats().getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE));
+                maxWritableBytesCount -= processIOWriteOperationForByteBufferBuilder(ioStats, ioStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE));
             } else {
                 executeTask(localIOThreadRequest.task, localIOThreadRequest.taskCallback);
                 localIOThreadRequest.cleanIOThreadTask();
@@ -221,29 +229,30 @@ final class SessionQueue {
 
     void processPendingRequestsWithStats(CpuTimeStats cpuTimeStats) throws IOException {
         int maxWritableBytesCount = maxBytesCountPerWriteCycle;
+        IOStats ioStats = session.getActiveIOStats();
         if (isPendingWriteNotFullyWritten()) {
-            long resumeStartTime = session.getActiveIOStats().getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE);
+            long resumeStartTime = ioStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE);
             long cpuTimeStart = session.cpuTimeInNanos(resumeStartTime);
-            maxWritableBytesCount -= resumePendingWrite(resumeStartTime);
-            cpuTimeStats.writeCpuTimeInNanos += session.cpuTimeInNanos(session.getActiveIOStats().getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE)) - cpuTimeStart;
+            maxWritableBytesCount -= resumePendingWrite(ioStats, resumeStartTime);
+            cpuTimeStats.writeCpuTimeInNanos += session.cpuTimeInNanos(ioStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE)) - cpuTimeStart;
         }
         while (canContinueProcessingIOThreadRequests(maxWritableBytesCount)
                 && ioThreadRequests.poll(localIOThreadWorkRequestConsumer)) {
             if (localIOThreadRequest.isIOWriteOperation()) {
-                long startTime = session.getActiveIOStats().getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE);
+                long startTime = ioStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE);
                 long cpuTimeStart = session.cpuTimeInNanos(startTime);
-                maxWritableBytesCount -= processIOWriteOperationForRegularBuffer(startTime);
-                cpuTimeStats.writeCpuTimeInNanos += session.cpuTimeInNanos(session.getActiveIOStats().getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE)) - cpuTimeStart;
+                maxWritableBytesCount -= processIOWriteOperationForRegularBuffer(ioStats, startTime);
+                cpuTimeStats.writeCpuTimeInNanos += session.cpuTimeInNanos(ioStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE)) - cpuTimeStart;
             } else if (localIOThreadRequest.isIOWriteOperationWithByteBufferBuilder()) {
-                long startTime = session.getActiveIOStats().getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE);
+                long startTime = ioStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE);
                 long cpuTimeStart = session.cpuTimeInNanos(startTime);
-                maxWritableBytesCount -= processIOWriteOperationForByteBufferBuilder(startTime);
-                cpuTimeStats.writeCpuTimeInNanos += session.cpuTimeInNanos(session.getActiveIOStats().getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE)) - cpuTimeStart;
+                maxWritableBytesCount -= processIOWriteOperationForByteBufferBuilder(ioStats, startTime);
+                cpuTimeStats.writeCpuTimeInNanos += session.cpuTimeInNanos(ioStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_WRITE)) - cpuTimeStart;
             } else {
-                long cpuTimeStart = session.cpuTimeInNanos(session.getActiveIOStats().getTimeInNanos(IOStats.Operation.IO_THREAD_TASK));
+                long cpuTimeStart = session.cpuTimeInNanos(ioStats.getTimeInNanos(IOStats.Operation.IO_THREAD_TASK));
                 executeTask(localIOThreadRequest.task, localIOThreadRequest.taskCallback);
                 localIOThreadRequest.cleanIOThreadTask();
-                cpuTimeStats.tasksCpuTimeInNanos += session.cpuTimeInNanos(session.getActiveIOStats().getTimeInNanos(IOStats.Operation.IO_THREAD_TASK)) - cpuTimeStart;
+                cpuTimeStats.tasksCpuTimeInNanos += session.cpuTimeInNanos(ioStats.getTimeInNanos(IOStats.Operation.IO_THREAD_TASK)) - cpuTimeStart;
             }
         }
         clearWriteInterestUnlessRequeued();
@@ -261,7 +270,7 @@ final class SessionQueue {
         }
     }
 
-    private int processIOWriteOperationForByteBufferBuilder(long localWriteStartTimeInNanos) throws IOException {
+    private int processIOWriteOperationForByteBufferBuilder(IOStats ioStats, long localWriteStartTimeInNanos) throws IOException {
         ByteBufferBuilder bbb = localIOThreadRequest.byteBufferBuilder;
         ByteBuffer bufferOut = null;
         try {
@@ -270,7 +279,7 @@ final class SessionQueue {
             // from here the built buffer is the write, so a partial one resumes as an ordinary buffer
             localIOThreadRequest.byteBuffer = bufferOut;
             localIOThreadRequest.ioBufferPoolByteBuffer = bbb.isPooledByteBuffer();
-            return writeBufferOut(localIOThreadRequest, false, localWriteStartTimeInNanos);
+            return writeBufferOut(localIOThreadRequest, false, ioStats, localWriteStartTimeInNanos);
         } finally {
             localIOThreadRequest.byteBufferBuilder = null;
             if (bufferOut != null && !isFullyWritten(bufferOut)) {
@@ -285,11 +294,11 @@ final class SessionQueue {
         }
     }
 
-    private int processIOWriteOperationForRegularBuffer(long localWriteStartTime) throws IOException {
+    private int processIOWriteOperationForRegularBuffer(IOStats ioStats, long localWriteStartTime) throws IOException {
         ByteBuffer bufferOut = localIOThreadRequest.byteBuffer;
         try {
             localIOThreadRequest.watermarkEnqueuedBytes = bufferOut.position();
-            return writeBufferOut(localIOThreadRequest, false, localWriteStartTime);
+            return writeBufferOut(localIOThreadRequest, false, ioStats, localWriteStartTime);
         } finally {
             if (!isFullyWritten(bufferOut)) {
                 pendingWrite.transferFromPoll(localIOThreadRequest);
@@ -302,12 +311,12 @@ final class SessionQueue {
         }
     }
 
-    private int resumePendingWrite(long localWriteStartTime) throws IOException {
+    private int resumePendingWrite(IOStats ioStats, long localWriteStartTime) throws IOException {
         ByteBuffer bufferOut = pendingWrite.byteBuffer;
         // read before the write: its own callback can hand the slot to another message
         boolean pooledBuffer = pendingWrite.ioBufferPoolByteBuffer;
         try {
-            return writeBufferOut(pendingWrite, true, localWriteStartTime);
+            return writeBufferOut(pendingWrite, true, ioStats, localWriteStartTime);
         } finally {
             if (isFullyWritten(bufferOut)) {
                 if (pooledBuffer) {
@@ -329,7 +338,7 @@ final class SessionQueue {
         }
     }
 
-    private int writeBufferOut(IOThreadRequest request, boolean resuming, long localWriteStartTime) throws IOException {
+    private int writeBufferOut(IOThreadRequest request, boolean resuming, IOStats ioStats, long localWriteStartTime) throws IOException {
         ByteBuffer bufferOut = request.byteBuffer;
         int consumedBefore = resuming ? bufferOut.position() : 0;
         int bytesWritten;
@@ -340,7 +349,7 @@ final class SessionQueue {
             reportWriteFailure(request, ex);
             throw ex;
         }
-        session.getActiveIOStats().onSocketWrite(session, bytesWritten, localWriteStartTime);
+        ioStats.onSocketWrite(session, bytesWritten, localWriteStartTime);
         boolean complete = isFullyWritten(bufferOut);
         if (writeWatermark.isEnabled()) {
             int consumed = bufferOut.position() - consumedBefore;
@@ -390,11 +399,5 @@ final class SessionQueue {
     private void reportCancelled(IOThreadRequest threadRequest) {
         callbacks.onFailed(new EOFException("Cancelled socket write on IOSession " + session.getId() + " due to disconnection"),
                 threadRequest.writeFuture, threadRequest.messageSentCallback, threadRequest.messageSendingContext, threadRequest.byteBuffer);
-    }
-
-    private static void discardRemaining(ByteBuffer bufferOut) {
-        if (bufferOut != null) {
-            bufferOut.position(bufferOut.limit());
-        }
     }
 }
