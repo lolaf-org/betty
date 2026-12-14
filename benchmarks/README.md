@@ -113,10 +113,20 @@ the error bars on throughput, where 1024 messages leave in about two socket writ
 
 ## Core affinity
 
-The JMH thread and betty's IO thread are pinned to cores derived from
-`availableProcessors()`, so **results depend on the machine's core count and hyper-threading layout** and two
-machines are not comparable. Aeron overrides this and runs unpinned: pinning the JMH thread destroys its
+`run-benchmark.sh` keeps each run on one set of CPUs with `taskset`, the same as staffix's `benchmarks/run.sh`. Its default,
+`6-11,18-23`, is one die of our machine with its hyper-threads: **set `BENCHMARK_RTT_CPUS` to the cores of one die of yours**,
+at least six of them for Aeron's threads. Every thread of the run then stays on that die.
+
+Within that set, the JMH thread is pinned to the last physical core and the IO thread to the one before it: 11 and 10 by
+default. The second half of the CPUs is taken for the hyper-threads of the first. Without `taskset`, the set is the whole
+machine. Aeron's media driver threads are pinned to the cores below, but its JMH thread is not: pinning it destroys its
 throughput, and why is not understood.
+
+Every client but Aeron is started from the IO thread's core, and a thread inherits the pinning of the one that starts it. So all
+the threads of a client share that one core, including those of `mina`, `jetty` and `asynchronousSocketChannel`. In the results
+up to 2026-11-14, these three shared the JMH thread's core instead, and `mina` ran without `TCP_NODELAY`, which the others set.
+
+**Two machines are not comparable**, whatever the CPUs.
 
 Each fork runs with `-Xms8g -Xmx8g` and the JVM options betty needs, one of which JDK 16 and older refuse
 (`--enable-native-access`, in the two client comparisons); those are in the `@Fork` annotations,
@@ -129,12 +139,12 @@ not in the surefire argLine, because nothing here runs under surefire.
 ./run-benchmark.sh                 # from this directory
 ```
 
-`run-benchmark.sh` runs each benchmark class in turn under `$JAVA_HOME/bin/java` when one is set, with the GC
-profiler on, and files each JSON as `results/jmh-result-<Benchmark>-<date>.json`, the same script ringos uses, so
+`run-benchmark.sh` runs each benchmark class in turn on [the same CPUs](#core-affinity), under `$JAVA_HOME/bin/java` when one
+is set, with the GC profiler on, and files each JSON as `results/jmh-result-<Benchmark>-<date>.json`, the same script ringos uses, so
 a result from either repository is named the same way. To run one on its own:
 
 ```bash
-java -jar target/benchmarks.jar -rf json -prof gc ClientRTTBenchmark -p clientSettings=STOCK
+taskset -c 6-11,18-23 java -jar target/benchmarks.jar -rf json -prof gc ClientRTTBenchmark -p clientSettings=STOCK
 ```
 
 ## Results

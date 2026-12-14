@@ -19,9 +19,22 @@ import lombok.experimental.UtilityClass;
 import lombok.extern.slf4j.Slf4j;
 import org.lolaf.ringos.clib.CLibraryApi;
 
+import java.util.BitSet;
+import java.util.stream.IntStream;
+
 @Slf4j
 @UtilityClass
 public class CorePinning {
+
+    private static final int[] ALLOWED_CPUS = allowedCpus();
+
+    /**
+     * The CPU of a physical core, counted back from the last one this process may use: {@code taskset} does not stop a
+     * thread from pinning itself elsewhere. Takes the second half of the CPUs for the hyper-threads of the first.
+     */
+    public static int cpuFromLastCore(int offset) {
+        return ALLOWED_CPUS[Math.floorMod(ALLOWED_CPUS.length / 2 - 1 - offset, ALLOWED_CPUS.length)];
+    }
 
     /**
      * Pins the calling thread, and logs a warning when it cannot: the run is then not comparable to others.
@@ -31,5 +44,10 @@ public class CorePinning {
         if (errno != 0) {
             log.warn("Cannot pin {} to core {}, errno {}", Thread.currentThread().getName(), core, errno);
         }
+    }
+
+    private static int[] allowedCpus() {
+        BitSet cpus = CLibraryApi.get().getThreadAffinity();
+        return cpus.isEmpty() ? IntStream.range(0, Runtime.getRuntime().availableProcessors()).toArray() : cpus.stream().toArray();
     }
 }

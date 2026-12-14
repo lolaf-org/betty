@@ -82,7 +82,7 @@ public class AeronClient extends AbstractClientBenchmark {
         if (getClientSettings().equals(ClientSettings.BUSY_SPIN)) {
             idleStrategyProvider = BusySpinIdleStrategy::new;
         }
-        AtomicInteger ioCoreAffinityStart = new AtomicInteger(IO_THREAD_CORE_AFFINITY);
+        AtomicInteger nextCoreFromLast = new AtomicInteger(1);
         final MediaDriver.Context context = new MediaDriver.Context()
                 .aeronDirectoryName(generateRandomDirName())
                 .publicationTermBufferLength(512 * 1024 * 1024)
@@ -90,13 +90,13 @@ public class AeronClient extends AbstractClientBenchmark {
                 .receiverIdleStrategy(idleStrategyProvider.get())
                 .threadingMode(ThreadingMode.DEDICATED)
                 .receiverThreadFactory(r -> new Thread(() -> {
-                    int nextCore = ioCoreAffinityStart.getAndDecrement();
+                    int nextCore = CorePinning.cpuFromLastCore(nextCoreFromLast.getAndIncrement());
                     log.info("Setting receiver IO core affinity to core " + nextCore);
                     CorePinning.pinCurrentThreadTo(nextCore);
                     r.run();
                 }))
                 .senderThreadFactory(r -> new Thread(() -> {
-                    int nextCore = ioCoreAffinityStart.getAndDecrement();
+                    int nextCore = CorePinning.cpuFromLastCore(nextCoreFromLast.getAndIncrement());
                     log.info("Setting sender IO core affinity to core " + nextCore);
                     CorePinning.pinCurrentThreadTo(nextCore);
                     r.run();

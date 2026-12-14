@@ -30,8 +30,8 @@ public class AbstractClientBenchmark {
     public static final int IO_WRITE_BUFFER_POOL_SIZE = 128;
     public static final int IO_WRITE_BUFFER_SIZE = READ_BUFFER_SIZE;
 
-    public static final int IO_THREAD_CORE_AFFINITY = Runtime.getRuntime().availableProcessors() / 2 - 2;
-    public static final int JMH_CORE_AFFINITY = Runtime.getRuntime().availableProcessors() / 2 - 1;
+    public static final int IO_THREAD_CORE_AFFINITY = CorePinning.cpuFromLastCore(1);
+    public static final int JMH_CORE_AFFINITY = CorePinning.cpuFromLastCore(0);
 
     BenchmarkServer server;
 
@@ -57,11 +57,22 @@ public class AbstractClientBenchmark {
         }
         try {
             setupServer();
-            setupClient(clientSettings);
+            startClientOnIOCore();
         } catch (IOException e) {
             throw new IllegalStateException("Failed to setup env", e);
         }
         waitForClientConnection();
+    }
+
+    // a thread inherits the pinning of the one that starts it: this pins the IO threads of every client, whatever starts them
+    private void startClientOnIOCore() throws IOException {
+        if (!enableBenchmarkThreadCoreAffinity()) {
+            setupClient(clientSettings);
+            return;
+        }
+        CorePinning.pinCurrentThreadTo(IO_THREAD_CORE_AFFINITY);
+        setupClient(clientSettings);
+        CorePinning.pinCurrentThreadTo(JMH_CORE_AFFINITY);
     }
 
     public void setupServer() throws IOException {
