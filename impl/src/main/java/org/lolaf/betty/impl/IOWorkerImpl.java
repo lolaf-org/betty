@@ -503,7 +503,7 @@ class IOWorkerImpl implements IOWorker {
         long totalCpuTime = 0;
         synchronized (registeredSessions) {
             for (IOSessionImpl session : registeredSessions) {
-                IOSessionImpl.CpuTimeStats cpuTimes = session.onIOWorkerStats(new IOSessionImpl.CpuTimeStats());
+                CpuTimeStats cpuTimes = session.onIOWorkerStats(new CpuTimeStats());
                 reportedStatistics.onReadCPUTimeTaken(this, session, cpuTimes.getReadCpuTimeInNanos());
                 reportedStatistics.onWriteCPUTimeTaken(this, session, cpuTimes.getWriteCpuTimeInNanos());
                 reportedStatistics.onTasksCPUTimeTaken(this, session, cpuTimes.getTasksCpuTimeInNanos());

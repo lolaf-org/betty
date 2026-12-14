@@ -252,7 +252,7 @@ class SecureIOSession extends IOSessionImpl {
         // over more than a read buffer sized from IOSettings holds. Growing to fit is not optional: these bytes are
         // off the socket already, and there is nowhere to put them back
         ByteBuffer readBuffer = getReadBuffer();
-        setReadBuffer(readBuffer = growReadBufferFor(readBuffer, leftOver.remaining()));
+        setReadBuffer(readBuffer = getReadBufferAllocator().ensureRoom(readBuffer, leftOver.remaining()));
         int leftOverBytes = leftOver.remaining();
         readBuffer.put(leftOver);
         readBuffer.flip();
@@ -425,14 +425,15 @@ class SecureIOSession extends IOSessionImpl {
             SSLEngineResult result = sslEngine.unwrap(readBuffer, decodingReadBuffer);
             switch (result.getStatus()) {
                 case BUFFER_OVERFLOW:
-                    decodedBuffer = decodingReadBuffer[0] = makeRoomInReadBuffer(decodedBuffer,
+                    decodedBuffer = decodingReadBuffer[0] = getReadBufferAllocator().grow(decodedBuffer,
                             sslEngine.getSession().getApplicationBufferSize(), maxDecodedBufferSize);
                     break;
                 case BUFFER_UNDERFLOW:
                     // our socket buffer is too small compared to ssl max packet size, increase its size and retry
                     // decoding.
                     if (sslEngine.getSession().getPacketBufferSize() > readBuffer.capacity()) {
-                        setReadBuffer(resizeReadBuffer(readBuffer, 0.3d, sslEngine.getSession().getPacketBufferSize()));
+                        readBuffer.compact();
+                        setReadBuffer(getReadBufferAllocator().ensureRoom(readBuffer, sslEngine.getSession().getPacketBufferSize() - readBuffer.position()));
                         ioStats.onSocketRead(this, readenBytes, localReadStartTime);
                         return;
                     }
