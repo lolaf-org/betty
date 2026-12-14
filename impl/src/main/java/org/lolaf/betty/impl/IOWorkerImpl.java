@@ -501,10 +501,10 @@ class IOWorkerImpl implements IOWorker {
                 reportedStatistics.onAcceptCPUTimeTaken(this, localAcceptCpuTime);
                 reportedStatistics.onConnectCPUTimeTaken(this, localConnectCpuTime);
                 reportedStatistics.onSelectedKeysCount(this, localSelectedKeysCounter);
-                if (s.takeFoundFullByWrite()) {
+                if (s.getAndClearWritesQueueFull()) {
                     reportedStatistics.onSessionWritesRingBufferFull(this, s);
                 }
-                if (s.takeFoundFullByTask()) {
+                if (s.getAndClearTasksQueueFull()) {
                     reportedStatistics.onSessionTasksRingBufferFull(this, s);
                 }
                 if (isLoadMeasured()) {

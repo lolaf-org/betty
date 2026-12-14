@@ -26,6 +26,7 @@ import org.lolaf.betty.api.lb.MinRegisteredSessionLoadBalancer;
 import org.lolaf.betty.api.settings.IOSettings;
 import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
 import org.lolaf.betty.api.stats.IOWorkerStats;
+import org.lolaf.ringos.Deadline;
 
 import java.time.Duration;
 import java.util.List;
@@ -194,6 +195,8 @@ class IOWorkerStatsTest extends AbstractTest {
         }
         producer.join(10_000);
         assertThat(producer.isAlive()).isFalse();
+        // or the task that blocks the IO thread next would find the queue full itself
+        assertThat(serverClientIOsession.waitForAllMessagesSent(Deadline.of(Duration.ofSeconds(10)))).isTrue();
     }
 
     private static void awaitRelease(CountDownLatch released) {

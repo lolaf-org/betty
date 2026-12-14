@@ -136,8 +136,8 @@ class IOSessionImpl implements IOSession {
     // what was last asked, which the IO thread copies to the plain field the writes read
     private volatile boolean pauseRequested;
     private boolean paused;
-    private volatile boolean foundFullByWrite;
-    private volatile boolean foundFullByTask;
+    private volatile boolean writesQueueFull;
+    private volatile boolean tasksQueueFull;
     @Getter(AccessLevel.PACKAGE)
     private IOWorkerImpl ownerWorker;
 
@@ -163,8 +163,8 @@ class IOSessionImpl implements IOSession {
         this.ioThreadRequests = ioSettings.isMultiThreadedWriteAPICalls() || orderedWrites
                 ? RingBufferFactory.build(RingBufferFactory.AccessType.SINGLE_CONSUMER_MULTI_PRODUCER, ioSettings.getTasksRingBufferSize(), IOThreadRequest::new)
                 : RingBufferFactory.build(RingBufferFactory.AccessType.SINGLE_CONSUMER_SINGLE_PRODUCER, ioSettings.getTasksRingBufferSize(), IOThreadRequest::new);
-        this.ioThreadSocketWriteRequestsRetryStrategy = getRetryStrategy(this::onQueueFoundFullByWrite);
-        this.ioThreadTaskRequestsRetryStrategy = getRetryStrategy(this::onQueueFoundFullByTask);
+        this.ioThreadSocketWriteRequestsRetryStrategy = getRetryStrategy(this::onWritesQueueFull);
+        this.ioThreadTaskRequestsRetryStrategy = getRetryStrategy(this::onTasksQueueFull);
         this.ioBufferPool = sharedIOBufferPool != null ? sharedIOBufferPool : ioSettings.getWriteIoBufferPoolSettings().newInstance();
         this.sharedIOBufferPool = sharedIOBufferPool != null;
         this.readBufferAllocator = ioSettings.isReadDirectBuffer() ? ByteBuffer::allocateDirect : ByteBuffer::allocate;
@@ -237,35 +237,35 @@ class IOSessionImpl implements IOSession {
         };
     }
 
-    private void onQueueFoundFullByWrite() {
+    private void onWritesQueueFull() {
         // written once per collection at most: the IO thread reads fields beside it
-        if (!foundFullByWrite) {
-            foundFullByWrite = true;
+        if (!writesQueueFull) {
+            writesQueueFull = true;
         }
     }
 
-    private void onQueueFoundFullByTask() {
-        if (!foundFullByTask) {
-            foundFullByTask = true;
+    private void onTasksQueueFull() {
+        if (!tasksQueueFull) {
+            tasksQueueFull = true;
         }
     }
 
-    /**
-     * Whether a write found the queue full since the last call.
-     */
-    boolean takeFoundFullByWrite() {
-        boolean found = foundFullByWrite;
-        foundFullByWrite = false;
-        return found;
+    boolean getAndClearWritesQueueFull() {
+        if (!writesQueueFull) {
+            // not cleared: it may have been raised since it was read
+            return false;
+        }
+        writesQueueFull = false;
+        return true;
     }
 
-    /**
-     * Whether a task found the queue full since the last call.
-     */
-    boolean takeFoundFullByTask() {
-        boolean found = foundFullByTask;
-        foundFullByTask = false;
-        return found;
+    boolean getAndClearTasksQueueFull() {
+        if (!tasksQueueFull) {
+            // not cleared: it may have been raised since it was read
+            return false;
+        }
+        tasksQueueFull = false;
+        return true;
     }
 
     void toggleIoStats(boolean enable) {
