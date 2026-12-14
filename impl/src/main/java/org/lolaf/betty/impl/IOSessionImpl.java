@@ -1197,12 +1197,6 @@ class IOSessionImpl implements IOSession {
         ByteBuffer onFull(ByteBuffer buffer, int requiredFreeSpace, int maxCapacity) throws ReadBufferFullException;
     }
 
-    private interface IOThreadSender {
-
-        boolean send(ByteBuffer message, IOWriter.MessageSentCallback<?> messageSentCallback, Object messageSendingContext,
-                     CompletableFuture<?> writeFuture, boolean ioBufferPoolByteBuffer);
-    }
-
     private interface WriteWatermarkStateTracker {
 
         void onEnqueued(int bytesCount);
@@ -1488,7 +1482,6 @@ class IOSessionImpl implements IOSession {
         private final RingBuffer.EventTranslatorTwoArg<IOThreadRequest, ByteBuffer, Boolean> translateSend = this::translateSend;
         private final RingBuffer.EventTranslatorThreeArg<IOThreadRequest, ByteBufferBuilder, MessageSentCallback<?>, Object> translateSendWithByteBufferBuilder = this::translateSendByteBufferBuilder;
         private final IOSession ioSession = IOSessionImpl.this;
-        private final IOThreadSender ioThreadSender = orderedWrites ? this::declineSendOnIOThread : this::sendOnIOThread;
 
         @Override
         public ByteBuffer borrow(int capacity) {
@@ -1529,52 +1522,43 @@ class IOSessionImpl implements IOSession {
 
         @Override
         public <C> CompletableFuture<C> send(ByteBuffer message, C messageSendingContext, boolean ioBufferPoolByteBuffer) {
+            CompletableFuture<C> future = new CompletableFuture<>();
             if (Thread.currentThread() == ioWorkerThread) {
-                CompletableFuture<C> ioThreadFuture = new CompletableFuture<>();
-                if (sendInIOThread(message, messageSendingContext, null, ioBufferPoolByteBuffer, ioThreadFuture)) {
-                    return ioThreadFuture;
+                if (canWriteNow()) {
+                    writeNow(message, null, messageSendingContext, future, ioBufferPoolByteBuffer);
+                    return future;
                 }
                 int enqueuedBytes = onWriteQueueing(message);
-                if (offerOrDrainAndRetry(translateSendWithFuture, message, ioThreadFuture, messageSendingContext, ioBufferPoolByteBuffer)) {
-                    registerWriteOperationIfNeeded();
-                    return ioThreadFuture;
+                if (afterOffer(offerOrDrainAndRetry(translateSendWithFuture, message, future, messageSendingContext, ioBufferPoolByteBuffer), enqueuedBytes)) {
+                    return future;
                 }
-                onWriteQueueingFailed(enqueuedBytes);
                 releaseSendingContextIfNeeded(messageSendingContext);
                 return CompletableFuture.failedFuture(writeRingFull());
             }
-            CompletableFuture<C> future = new CompletableFuture<>();
             int enqueuedBytes = onWriteQueueing(message);
-            if (!ioThreadRequests.offerRetrying(translateSendWithFuture, message, future, messageSendingContext, ioBufferPoolByteBuffer, ioThreadSocketWriteRequestsRetryStrategy)) {
-                onWriteQueueingFailed(enqueuedBytes);
-                return inactiveIOWriter.send(message, messageSendingContext, ioBufferPoolByteBuffer);
+            if (afterOffer(ioThreadRequests.offerRetrying(translateSendWithFuture, message, future, messageSendingContext, ioBufferPoolByteBuffer, ioThreadSocketWriteRequestsRetryStrategy), enqueuedBytes)) {
+                return future;
             }
-            registerWriteOperationIfNeeded();
-            return future;
+            return inactiveIOWriter.send(message, messageSendingContext, ioBufferPoolByteBuffer);
         }
 
         @Override
         public <C> void send(ByteBuffer message, C messageSendingContext, MessageSentCallback<C> messageSentCallback, boolean ioBufferPoolByteBuffer) {
             if (Thread.currentThread() == ioWorkerThread) {
-                if (sendInIOThread(message, messageSendingContext, messageSentCallback, ioBufferPoolByteBuffer, null)) {
+                if (canWriteNow()) {
+                    writeNow(message, messageSentCallback, messageSendingContext, null, ioBufferPoolByteBuffer);
                     return;
                 }
                 int enqueuedBytes = onWriteQueueing(message);
-                if (offerOrDrainAndRetry(translateSendWithCallback, message, messageSentCallback, messageSendingContext, ioBufferPoolByteBuffer)) {
-                    registerWriteOperationIfNeeded();
-                    return;
+                if (!afterOffer(offerOrDrainAndRetry(translateSendWithCallback, message, messageSentCallback, messageSendingContext, ioBufferPoolByteBuffer), enqueuedBytes)) {
+                    safelyProcessCallbackOnIOException(writeRingFull(), null, messageSentCallback, messageSendingContext, message);
                 }
-                onWriteQueueingFailed(enqueuedBytes);
-                safelyProcessCallbackOnIOException(writeRingFull(), null, messageSentCallback, messageSendingContext, message);
                 return;
             }
             int enqueuedBytes = onWriteQueueing(message);
-            if (!ioThreadRequests.offerRetrying(translateSendWithCallback, message, messageSentCallback, messageSendingContext, ioBufferPoolByteBuffer, ioThreadSocketWriteRequestsRetryStrategy)) {
-                onWriteQueueingFailed(enqueuedBytes);
+            if (!afterOffer(ioThreadRequests.offerRetrying(translateSendWithCallback, message, messageSentCallback, messageSendingContext, ioBufferPoolByteBuffer, ioThreadSocketWriteRequestsRetryStrategy), enqueuedBytes)) {
                 inactiveIOWriter.send(message, messageSendingContext, messageSentCallback, ioBufferPoolByteBuffer);
-                return;
             }
-            registerWriteOperationIfNeeded();
         }
 
         @Override
@@ -1585,67 +1569,61 @@ class IOSessionImpl implements IOSession {
         @Override
         public void send(ByteBuffer message, boolean ioBufferPoolByteBuffer) {
             if (Thread.currentThread() == ioWorkerThread) {
-                if (sendInIOThread(message, null, null, ioBufferPoolByteBuffer, null)) {
+                if (canWriteNow()) {
+                    writeNow(message, null, null, null, ioBufferPoolByteBuffer);
                     return;
                 }
                 int enqueuedBytes = onWriteQueueing(message);
-                if (offerOrDrainAndRetry(translateSend, message, ioBufferPoolByteBuffer)) {
-                    registerWriteOperationIfNeeded();
-                    return;
+                if (!afterOffer(offerOrDrainAndRetry(translateSend, message, ioBufferPoolByteBuffer), enqueuedBytes)) {
+                    ioEventsListener.onWriteFailure(ioSession, message.flip());
                 }
-                onWriteQueueingFailed(enqueuedBytes);
-                ioEventsListener.onWriteFailure(ioSession, message.flip());
                 return;
             }
             int enqueuedBytes = onWriteQueueing(message);
-            if (!ioThreadRequests.offerRetrying(translateSend, message, ioBufferPoolByteBuffer, ioThreadSocketWriteRequestsRetryStrategy)) {
-                onWriteQueueingFailed(enqueuedBytes);
+            if (!afterOffer(ioThreadRequests.offerRetrying(translateSend, message, ioBufferPoolByteBuffer, ioThreadSocketWriteRequestsRetryStrategy), enqueuedBytes)) {
                 inactiveIOWriter.send(message, ioBufferPoolByteBuffer);
-                return;
             }
-            registerWriteOperationIfNeeded();
         }
 
         @Override
         public <C> void send(ByteBufferBuilder byteBufferBuilder, C messageSendingContext, MessageSentCallback<C> messageSentCallback) {
             if (Thread.currentThread() == ioWorkerThread) {
-                // !paused as well: this branch builds the message before offering it, and a declined send would have
-                // nowhere to put one the builder can no longer be asked for a second time
-                if (!orderedWrites && !paused && isPendingWriteFullyWritten()) {
+                if (canWriteNow()) {
                     try {
-                        ioThreadSender.send(byteBufferBuilder.build(), messageSentCallback, messageSendingContext, null, byteBufferBuilder.isPooledByteBuffer());
+                        writeNow(byteBufferBuilder.build(), messageSentCallback, messageSendingContext, null, byteBufferBuilder.isPooledByteBuffer());
                     } catch (IOException ex) {
                         // for byteBufferBuilder.build()
                         safelyProcessCallbackOnIOException(ex, null, messageSentCallback, messageSendingContext, null);
                     }
                     return;
                 }
-                int estimatedBytes = 0;
-                if (writeWatermarkState.isEnabled()) {
-                    estimatedBytes = byteBufferBuilder.getEstimatedByteBufferSize();
-                    writeWatermarkState.onEnqueued(estimatedBytes);
-                }
-                if (offerOrDrainAndRetry(translateSendWithByteBufferBuilder, byteBufferBuilder, messageSentCallback, messageSendingContext)) {
+                int enqueuedBytes = onWriteQueueing(byteBufferBuilder);
+                if (afterOffer(offerOrDrainAndRetry(translateSendWithByteBufferBuilder, byteBufferBuilder, messageSentCallback, messageSendingContext), enqueuedBytes)) {
                     notifyQueued(byteBufferBuilder);
-                    registerWriteOperationIfNeeded();
-                    return;
+                } else {
+                    safelyProcessCallbackOnIOException(writeRingFull(), null, messageSentCallback, messageSendingContext, null);
                 }
-                onWriteQueueingFailed(estimatedBytes);
-                safelyProcessCallbackOnIOException(writeRingFull(), null, messageSentCallback, messageSendingContext, null);
                 return;
             }
-            int enqueuedBytes = 0;
-            if (writeWatermarkState.isEnabled()) {
-                // important enqueue first as the ioThreadRequests could be faster processing the byteBufferBuilder and call release() before calling getEstimatedByteBufferSize()
-                enqueuedBytes = byteBufferBuilder.getEstimatedByteBufferSize();
-                writeWatermarkState.onEnqueued(enqueuedBytes);
-            }
-            if (!ioThreadRequests.offerRetrying(translateSendWithByteBufferBuilder, byteBufferBuilder, messageSentCallback, messageSendingContext, ioThreadSocketWriteRequestsRetryStrategy)) {
-                onWriteQueueingFailed(enqueuedBytes);
+            // before the offer: the IO thread may release the builder before this thread asks for its size
+            int enqueuedBytes = onWriteQueueing(byteBufferBuilder);
+            if (!afterOffer(ioThreadRequests.offerRetrying(translateSendWithByteBufferBuilder, byteBufferBuilder, messageSentCallback, messageSendingContext, ioThreadSocketWriteRequestsRetryStrategy), enqueuedBytes)) {
                 inactiveIOWriter.send(byteBufferBuilder, messageSendingContext, messageSentCallback);
-                return;
             }
-            registerWriteOperationIfNeeded();
+        }
+
+        private boolean canWriteNow() {
+            // a paused session puts nothing on the socket: what it sends is queued, and leaves on resume
+            return !orderedWrites && !paused && isPendingWriteFullyWritten();
+        }
+
+        private boolean afterOffer(boolean accepted, int enqueuedBytes) {
+            if (accepted) {
+                registerWriteOperationIfNeeded();
+            } else {
+                onWriteQueueingFailed(enqueuedBytes);
+            }
+            return accepted;
         }
 
         private void registerWriteOperationIfNeeded() {
@@ -1659,10 +1637,6 @@ class IOSessionImpl implements IOSession {
                 // disconnected, or moving: the new worker registers the session for writes when it takes it. Waiting for
                 // that would freeze an IO thread sending to a session that is moving to it
             }
-        }
-
-        private <C> boolean sendInIOThread(ByteBuffer message, C messageSendingContext, MessageSentCallback<C> messageSentCallback, boolean ioBufferPoolByteBuffer, CompletableFuture<?> writeFuture) {
-            return isPendingWriteFullyWritten() && ioThreadSender.send(message, messageSentCallback, messageSendingContext, writeFuture, ioBufferPoolByteBuffer);
         }
 
         private void notifyQueued(ByteBufferBuilder byteBufferBuilder) {
@@ -1715,6 +1689,15 @@ class IOSessionImpl implements IOSession {
             return enqueuedBytes;
         }
 
+        private int onWriteQueueing(ByteBufferBuilder byteBufferBuilder) {
+            if (!writeWatermarkState.isEnabled()) {
+                return 0;
+            }
+            int enqueuedBytes = byteBufferBuilder.getEstimatedByteBufferSize();
+            writeWatermarkState.onEnqueued(enqueuedBytes);
+            return enqueuedBytes;
+        }
+
         private void onWriteQueueingFailed(int enqueuedBytes) {
             if (writeWatermarkState.isEnabled()) {
                 writeWatermarkState.onDequeued(enqueuedBytes);
@@ -1726,18 +1709,8 @@ class IOSessionImpl implements IOSession {
                     + "what it holds did not free it, the peer is not reading");
         }
 
-        private boolean declineSendOnIOThread(ByteBuffer message, MessageSentCallback<?> messageSentCallback, Object messageSendingContext,
-                                              CompletableFuture<?> writeFuture, boolean ioBufferPoolByteBuffer) {
-            return false;
-        }
-
-        private boolean sendOnIOThread(ByteBuffer message, MessageSentCallback<?> messageSentCallback, Object messageSendingContext,
-                                       CompletableFuture<?> writeFuture, boolean ioBufferPoolByteBuffer) {
-            if (paused) {
-                // a paused session puts nothing on the socket, and the selector is not what stops this write: queueing
-                // it is, and it leaves on resume
-                return false;
-            }
+        private void writeNow(ByteBuffer message, MessageSentCallback<?> messageSentCallback, Object messageSendingContext,
+                              CompletableFuture<?> writeFuture, boolean ioBufferPoolByteBuffer) {
             int bytesToEnqueue = message.position();
             pendingWrite.translate(message, messageSentCallback, messageSendingContext, ioBufferPoolByteBuffer, writeFuture,
                     activeIOStats.getTimeInNanos(IOStats.Operation.IO_MESSAGE_WRITE), bytesToEnqueue);
@@ -1763,7 +1736,6 @@ class IOSessionImpl implements IOSession {
                     }
                 }
             }
-            return true;
         }
     }
 }
