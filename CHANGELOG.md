@@ -30,8 +30,8 @@ matching `[x.y.z]:` link definition at the foot of the file.
 
 - **A TLS client that connects by IP address and checks the server's host name now checks the certificate against that
   address**, not against the name DNS has for it. Connect by name if the certificate only has a name.
-- **The `-XX:AutoBoxCacheMax` warning suggests a much smaller value**, based on the descriptors the process has open. The
-  former one could waste megabytes of heap.
+- **The `-XX:AutoBoxCacheMax` message is now logged at info level instead of warning, and suggests a much smaller value**,
+  based on the descriptors the process has open. The former one could waste megabytes of heap.
 
 ### Fixed
 

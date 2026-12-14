@@ -118,7 +118,8 @@ The JMH thread and betty's IO thread are pinned to cores derived from
 machines are not comparable. Aeron overrides this and runs unpinned: pinning the JMH thread destroys its
 throughput, and why is not understood.
 
-Each fork runs with `-Xms8g -Xmx8g` and the two `--add-opens` betty needs; those are in the `@Fork` annotations,
+Each fork runs with `-Xms8g -Xmx8g` and the JVM options betty needs, one of which JDK 16 and older refuse
+(`--enable-native-access`, in the two client comparisons); those are in the `@Fork` annotations,
 not in the surefire argLine, because nothing here runs under surefire.
 
 ## Running them
