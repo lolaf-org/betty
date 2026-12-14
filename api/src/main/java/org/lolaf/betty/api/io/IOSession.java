@@ -216,7 +216,8 @@ public interface IOSession extends IOWriter {
     boolean waitForAllMessagesRead(Deadline maxWaitTime);
 
     /**
-     * Pauses all current IO read and write operations
+     * Pauses all current IO read and write operations. Tasks still run: one given to {@link #processTask(Runnable)} from
+     * another thread also sends the messages waiting in the session's queue, which they share.
      *
      * @param flushAllReadsAndWritesDeadline how long to let the reads and writes already in flight finish before
      *                                       the session stops selecting

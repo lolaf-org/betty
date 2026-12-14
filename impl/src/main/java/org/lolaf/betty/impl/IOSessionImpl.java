@@ -25,7 +25,6 @@ import org.lolaf.betty.api.RemoteSessionsFilter;
 import org.lolaf.betty.api.io.*;
 import org.lolaf.betty.api.settings.IOBufferPoolSettings;
 import org.lolaf.betty.api.settings.IOSettings;
-import org.lolaf.betty.api.ss.SelectStrategy;
 import org.lolaf.betty.api.stats.IOStats;
 import org.lolaf.ringos.Deadline;
 import org.lolaf.ringos.idling.BackoffIdleStrategy;
@@ -135,6 +134,8 @@ class IOSessionImpl implements IOSession {
     private boolean ioWorkerStatsEnabled;
     private volatile boolean processingReadOperation;
     private boolean disconnectionAfterRead;
+    // what was last asked, which the IO thread copies to the plain field the writes read
+    private volatile boolean pauseRequested;
     private boolean paused;
     @Getter(AccessLevel.PACKAGE)
     private IOWorkerImpl ownerWorker;
@@ -277,35 +278,73 @@ class IOSessionImpl implements IOSession {
             waitForAllMessagesRead(flushAllReadsAndWritesDeadline.fromRemainingTime(0.5));
             waitForAllMessagesSent(flushAllReadsAndWritesDeadline);
         }
-        processTaskWithCountdownLatch(countDownLatch -> {
-            selectionKey.interestOpsAnd(~SelectionKey.OP_READ);
-            selectionKey.interestOpsAnd(~SelectionKey.OP_WRITE);
-            countDownLatch.countDown();
-        });
+        pauseRequested = true;
+        applyPauseRequestOnIOThread();
     }
 
     @Override
     public void resume() {
-        processTaskWithCountdownLatch(countDownLatch -> {
-            selectionKey.interestOpsOr(SelectionKey.OP_READ);
-            // since OP WRITE is selected when creating the task, the ioThreadRequests will be likely empty
-            // and write message processed before this one is done
-            if (!ioThreadRequests.isEmpty()) {
-                selectionKey.interestOpsOr(SelectionKey.OP_WRITE);
-            }
-            paused = false;
-            countDownLatch.countDown();
-        });
+        pauseRequested = false;
+        applyPauseRequestOnIOThread();
     }
 
-    private void processTaskWithCountdownLatch(Consumer<CountDownLatch> ct) {
-        CountDownLatch countDownLatch = new CountDownLatch(1);
-        processTask(() -> ct.accept(countDownLatch));
+    private void applyPauseRequestOnIOThread() {
+        if (isWithinIOThread()) {
+            applyPauseRequest();
+            return;
+        }
+        // read after the request is written: a worker taking the session from here on sees the request
+        if (selectionKey == null) {
+            return;
+        }
+        // not the session's queue: it can be full, and that of a paused session only empties once resumed
+        CountDownLatch applied = new CountDownLatch(1);
+        if (!ownerWorker.submitPauseRequest(this, applied)) {
+            return;
+        }
+        // two IO threads each waiting for the other to pause or resume one of its sessions would never wake up
+        if (IOWorkerImpl.isIOWorkerThread()) {
+            return;
+        }
         try {
-            countDownLatch.await();
+            applied.await();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    /**
+     * IO thread only.
+     */
+    void applyPauseRequest() {
+        paused = pauseRequested;
+        try {
+            if (!paused) {
+                selectionKey.interestOps(SelectionKey.OP_READ | SelectionKey.OP_WRITE);
+                return;
+            }
+            selectionKey.interestOps(0);
+            // looked for after the interest is cleared, or a task queued in between would wait for the resume
+            if (hasQueuedTask()) {
+                selectionKey.interestOpsOr(SelectionKey.OP_WRITE);
+            }
+        } catch (CancelledKeyException ex) {
+            log.debug("IOSession {} is disconnected, or moving and then its new IO worker applies the request", id);
+        }
+    }
+
+    private boolean hasQueuedTask() {
+        AtomicBoolean taskFound = new AtomicBoolean();
+        ioThreadRequests.forEach(request -> {
+            if (request.isTask()) {
+                taskFound.set(true);
+            }
+        });
+        return taskFound.get();
+    }
+
+    boolean isOnSelector(Selector selector) {
+        return hasActiveSelectionKey() && selectionKey.selector() == selector;
     }
 
     boolean isConnectionAllowed() {
@@ -316,14 +355,14 @@ class IOSessionImpl implements IOSession {
         // well nothing to do
     }
 
-    boolean start(Selector selector, SelectStrategy selectStrategy, Consumer<IOSession> sessionStoppedConsumer,
+    boolean start(Selector selector, Runnable wakeupAction, Consumer<IOSession> sessionStoppedConsumer,
                   Consumer<IOSession> tasksRingBufferFullConsumer, Consumer<IOSession> writesRingBufferFullConsumer,
                   Thread ioWorkerThread, IOWorker ioWorker) throws IOException {
         started.set(true);
         if (!isConnectionAllowed()) {
             return false;
         }
-        prepareForIO(selector, selectStrategy, sessionStoppedConsumer, tasksRingBufferFullConsumer,
+        prepareForIO(selector, wakeupAction, sessionStoppedConsumer, tasksRingBufferFullConsumer,
                 writesRingBufferFullConsumer, ioWorkerThread, ioWorker);
         notifyConnected();
         return true;
@@ -333,7 +372,7 @@ class IOSessionImpl implements IOSession {
      * Everything {@link #start} does to make the session able to do I/O, short of declaring it usable: the selection
      * key exists once this returns, so the session is receiving readiness events.
      */
-    void prepareForIO(Selector selector, SelectStrategy selectStrategy, Consumer<IOSession> sessionStoppedConsumer,
+    void prepareForIO(Selector selector, Runnable wakeupAction, Consumer<IOSession> sessionStoppedConsumer,
                       Consumer<IOSession> tasksRingBufferFullConsumer, Consumer<IOSession> writesRingBufferFullConsumer,
                       Thread ioWorkerThread, IOWorker ioWorker) throws IOException {
         this.sessionStoppedConsumer = sessionStoppedConsumer;
@@ -342,7 +381,7 @@ class IOSessionImpl implements IOSession {
         if (!sharedIOBufferPool) {
             ioBufferPool.start(this);
         }
-        attachToIOWorker(selector, selectStrategy, sessionStoppedConsumer, tasksRingBufferFullConsumer, writesRingBufferFullConsumer, ioWorkerThread, ioWorker);
+        attachToIOWorker(selector, wakeupAction, sessionStoppedConsumer, tasksRingBufferFullConsumer, writesRingBufferFullConsumer, ioWorkerThread, ioWorker);
     }
 
     void notifyConnected() {
@@ -361,7 +400,7 @@ class IOSessionImpl implements IOSession {
         }
     }
 
-    void attachToIOWorker(Selector selector, SelectStrategy selectStrategy, Consumer<IOSession> sessionStoppedConsumer,
+    void attachToIOWorker(Selector selector, Runnable wakeupAction, Consumer<IOSession> sessionStoppedConsumer,
                           Consumer<IOSession> tasksRingBufferFullConsumer, Consumer<IOSession> writesRingBufferFullConsumer,
                           Thread ioWorkerThread, IOWorker ioWorker) throws IOException {
         this.ownerWorker = (IOWorkerImpl) ioWorker;
@@ -369,9 +408,9 @@ class IOSessionImpl implements IOSession {
         this.ioThreadTaskRequestsRetryStrategy = getRetryStrategy(tasksRingBufferFullConsumer);
         this.ioThreadSocketWriteRequestsRetryStrategy = getRetryStrategy(writesRingBufferFullConsumer);
         this.ioWorkerThread = ioWorkerThread;
-        Runnable wakeupAction = selectStrategy.wakeupAction(selector);
         this.wakeupSelectorIfNeeded = wakeupAction != null ? wakeupAction : this::nothingToDo;
-        this.selectionKey = socket.register(selector, SelectionKey.OP_READ | SelectionKey.OP_WRITE, this);
+        this.selectionKey = socket.register(selector, 0, this);
+        applyPauseRequest();
     }
 
     /**
@@ -1090,6 +1129,12 @@ class IOSessionImpl implements IOSession {
         }
     }
 
+    void disconnectUnlessAlreadyDone() {
+        if (connectionState != ConnectionState.DISCONNECTED) {
+            disconnect();
+        }
+    }
+
     private int pendingWriteRemaining() {
         ByteBuffer pendingWritesOut = pendingWrite.byteBuffer;
         return pendingWritesOut == null ? 0 : pendingWritesOut.remaining();
@@ -1238,6 +1283,10 @@ class IOSessionImpl implements IOSession {
             return this.byteBufferBuilder != null;
         }
 
+        boolean isTask() {
+            return this.task != null;
+        }
+
         void cleanRegularIOWriteOperation() {
             this.byteBuffer = null;
             this.messageSentCallback = null;
@@ -1368,7 +1417,7 @@ class IOSessionImpl implements IOSession {
 
         @Override
         public void send(byte[] message) {
-            ioEventsListener.onWriteFailure(IOSessionImpl.this, ByteBuffer.wrap(message).flip());
+            ioEventsListener.onWriteFailure(IOSessionImpl.this, ByteBuffer.wrap(message));
         }
 
         @Override
@@ -1554,14 +1603,17 @@ class IOSessionImpl implements IOSession {
                     }
                     return;
                 }
+                int estimatedBytes = 0;
                 if (writeWatermarkState.isEnabled()) {
-                    writeWatermarkState.onEnqueued(byteBufferBuilder.getEstimatedByteBufferSize());
+                    estimatedBytes = byteBufferBuilder.getEstimatedByteBufferSize();
+                    writeWatermarkState.onEnqueued(estimatedBytes);
                 }
                 if (offerOrDrainAndRetry(translateSendWithByteBufferBuilder, byteBufferBuilder, messageSentCallback, messageSendingContext)) {
                     notifyQueued(byteBufferBuilder);
                     registerWriteOperationIfNeeded();
                     return;
                 }
+                onWriteQueueingFailed(estimatedBytes);
                 safelyProcessCallbackOnIOException(writeRingFull(), null, messageSentCallback, messageSendingContext, null);
                 return;
             }
@@ -1587,14 +1639,8 @@ class IOSessionImpl implements IOSession {
                 selectionKey.interestOpsOr(SelectionKey.OP_WRITE);
                 wakeupSelectorIfNeeded.run();
             } catch (CancelledKeyException ex) {
-                // Either session is being migrated (selectionKey briefly cancelled between
-                // detach and re-attach) or session is fully stopped. Retry while alive — the
-                // volatile selectionKey will eventually point to the new key after attach.
-                if (!started.get()) {
-                    return;
-                }
-                Thread.yield();
-                registerWriteOperationIfNeeded();
+                // disconnected, or moving: the new worker registers the session for writes when it takes it. Waiting for
+                // that would freeze an IO thread sending to a session that is moving to it
             }
         }
 

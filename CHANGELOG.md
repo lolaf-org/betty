@@ -57,6 +57,17 @@ matching `[x.y.z]:` link definition at the foot of the file.
 - **`IOStats.onSocketRead` and `onSocketWrite` received zero as start time**, unless `IOWorkerStats` were on.
 - **`IOEventsListener.onTask` was never called.** If you override it, check that it runs the task and calls its callback: it
   now receives every task given to `IOSession.processTask`.
+- **A session stopped while its IO thread was stopping could stay open**, without `onDisconnected`, and `whenDisconnected`
+  never completed.
+- **`pause` and `resume` could block for ever**: on a disconnected session, when the session's queue was full, when the peer had
+  stopped reading, or when two IO threads did it to a session of each other at once. As a result, `pause` with an immediate deadline
+  no longer sends the messages still queued: they wait for `resume`. Give it a deadline to send them first.
+- **A paused session started again by itself** when rebalancing moved it to another IO thread.
+- **`send` could throw a `StackOverflowError`** while rebalancing moved the session to a busy IO thread.
+- **The low watermark event could never come** after the session's queue refused messages sent from the IO thread with a
+  `ByteBufferBuilder`.
+- **`onWriteFailure` received an empty buffer** for a `send(byte[])` on a stopped session.
+- **`SelectStrategy.wakeupAction` was called again for each new session**, instead of once per selector as documented.
 - **`IOBufferPoolStats.onHitRatio` received `NaN`** when no buffer was asked for during a period. It is no longer called then.
 
 ## [0.9.6] - 2026-11-27

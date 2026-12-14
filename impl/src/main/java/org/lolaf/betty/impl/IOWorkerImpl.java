@@ -48,6 +48,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 @Slf4j
 class IOWorkerImpl implements IOWorker {
@@ -313,6 +314,17 @@ class IOWorkerImpl implements IOWorker {
     }
 
     /**
+     * Has the IO thread apply the session's last {@code pause} or {@code resume}, unless the session has left this worker:
+     * the one that takes it applies it.
+     *
+     * @param applied counted down once there is nothing left to wait for
+     * @return false when the worker is stopping
+     */
+    boolean submitPauseRequest(IOSessionImpl session, CountDownLatch applied) {
+        return submit(IOWorkerCommand.pauseRequest(session, applied));
+    }
+
+    /**
      * Has the IO thread move itself to a CPU, unless that is what was last asked and it was not refused.
      *
      * @param cpu the CPU to run on, or null for the CPUs the thread started with
@@ -358,6 +370,9 @@ class IOWorkerImpl implements IOWorker {
                 case DISCONNECT:
                     handleDisconnect(cmd);
                     break;
+                case PAUSE_OR_RESUME:
+                    handlePauseRequest(cmd);
+                    break;
                 case PIN:
                     requestedCpu.compareAndSet(cmd.cpu, ioThreadPinning.pinTo(cmd.cpu));
                     break;
@@ -383,7 +398,7 @@ class IOWorkerImpl implements IOWorker {
                 closeQuietly(cmd.socket);
                 break;
             case DETACH:
-                // the session is still registered here: stopRegisteredSessions closes it next
+                // the session is still on this worker: stopSessions closes it next
                 cmd.resultFuture.completeExceptionally(stoppedException());
                 break;
             case ATTACH:
@@ -391,13 +406,24 @@ class IOWorkerImpl implements IOWorker {
                 returnToOrigin(cmd.session, cmd.otherWorker);
                 break;
             case DISCONNECT:
-                // the session is still registered here: stopRegisteredSessions closes it next
-                cmd.disconnection.countDown();
+                disconnectAfterStop(cmd);
+                break;
+            case PAUSE_OR_RESUME:
+                cmd.done.countDown();
                 break;
             case PIN:
                 break;
             default:
                 throw new IllegalStateException("Unhandled command " + cmd.type);
+        }
+    }
+
+    private void disconnectAfterStop(IOWorkerCommand command) {
+        try {
+            handleDisconnect(command);
+        } catch (RuntimeException ex) {
+            log.error("Failed to disconnect IOSession {} on IO worker {} exit", command.session.getId(), name, ex);
+            command.done.countDown();
         }
     }
 
@@ -432,10 +458,20 @@ class IOWorkerImpl implements IOWorker {
 
     private void handleDisconnect(IOWorkerCommand command) {
         if (registeredSessions.contains(command.session)) {
-            command.session.flushThenDisconnect(command.disconnection);
+            command.session.flushThenDisconnect(command.done);
         } else {
             // migrating: only the session's own queue follows it to its next worker
-            command.session.queueDisconnection(command.disconnection);
+            command.session.queueDisconnection(command.done);
+        }
+    }
+
+    private void handlePauseRequest(IOWorkerCommand command) {
+        try {
+            if (command.session.isOnSelector(selector)) {
+                command.session.applyPauseRequest();
+            }
+        } finally {
+            command.done.countDown();
         }
     }
 
@@ -445,7 +481,7 @@ class IOWorkerImpl implements IOWorker {
     }
 
     private void attach(IOSessionImpl session) throws IOException {
-        session.attachToIOWorker(selector, selectStrategy, this::onSessionStopped, this::onIOSessionTasksBufferFull,
+        session.attachToIOWorker(selector, selectorWakeupIfNeeded, this::onSessionStopped, this::onIOSessionTasksBufferFull,
                 this::onIOSessionWritesBufferFull, this.ioWorkerThread, this);
         addRegisteredSession(session);
         log.info("IOSession {} has been attached to IOWorker {}", session.getId(), this.getName());
@@ -488,7 +524,7 @@ class IOWorkerImpl implements IOWorker {
                 onIOWorkerCommandAfterStop(command);
             }
             closePendingConnections();
-            stopRegisteredSessions();
+            stopSessions();
         }
     }
 
@@ -508,14 +544,18 @@ class IOWorkerImpl implements IOWorker {
         }
     }
 
-    private void stopRegisteredSessions() {
-        List<IOSessionImpl> sessions;
-        synchronized (registeredSessions) {
-            sessions = List.copyOf(registeredSessions);
-        }
+    private void stopSessions() {
+        // not registeredSessions: a session whose stop has begun may have left it, still waiting for its disconnection
+        List<IOSessionImpl> sessions = selector.keys().stream()
+                .map(SelectionKey::attachment)
+                .filter(IOSessionImpl.class::isInstance)
+                .map(IOSessionImpl.class::cast)
+                .collect(Collectors.toList());
         for (IOSessionImpl session : sessions) {
             try {
                 session.stop(org.lolaf.ringos.Deadline.immediate());
+                // a stop already begun by another thread makes this one a no-op, and cannot reach this worker any more
+                session.disconnectUnlessAlreadyDone();
             } catch (RuntimeException ex) {
                 log.error("Failed to stop IOSession {} on IO worker {} exit", session.getId(), name, ex);
             }
@@ -799,7 +839,7 @@ class IOWorkerImpl implements IOWorker {
             ((SecureIOSession) ioSession).handOffAfterHandshake(handOffTarget);
         }
         try {
-            if (ioSession.start(selector, selectStrategy, this::onSessionStopped, this::onIOSessionTasksBufferFull,
+            if (ioSession.start(selector, selectorWakeupIfNeeded, this::onSessionStopped, this::onIOSessionTasksBufferFull,
                     this::onIOSessionWritesBufferFull, ioWorkerThread, this)) {
                 if (!ioSession.isStarted()) {
                     // stopped from inside start, by a failed TLS handshake or a stop() in onConnected: already cleaned up
@@ -859,7 +899,7 @@ class IOWorkerImpl implements IOWorker {
     }
 
     private enum CommandType {
-        REGISTER, CONNECT, DETACH, ATTACH, DISCONNECT, PIN
+        REGISTER, CONNECT, DETACH, ATTACH, DISCONNECT, PAUSE_OR_RESUME, PIN
     }
 
     @Value
@@ -875,7 +915,7 @@ class IOWorkerImpl implements IOWorker {
         private final IOWorkerImpl otherWorker;
         private final IOSessionImpl session;
         private final CompletableFuture<Void> resultFuture;
-        private final CountDownLatch disconnection;
+        private final CountDownLatch done;
         private final boolean clientSession;
         private final SocketChannel socket;
         private final InetSocketAddress address;
@@ -891,7 +931,11 @@ class IOWorkerImpl implements IOWorker {
         }
 
         static IOWorkerCommand disconnection(IOSessionImpl session, CountDownLatch disconnection) {
-            return builder().type(CommandType.DISCONNECT).session(session).disconnection(disconnection).build();
+            return builder().type(CommandType.DISCONNECT).session(session).done(disconnection).build();
+        }
+
+        static IOWorkerCommand pauseRequest(IOSessionImpl session, CountDownLatch applied) {
+            return builder().type(CommandType.PAUSE_OR_RESUME).session(session).done(applied).build();
         }
 
         static IOWorkerCommand registration(boolean clientSession, SocketChannel socket, BaseBuilder baseBuilder) {

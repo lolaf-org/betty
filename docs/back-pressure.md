@@ -39,6 +39,9 @@ is full too, the send fails and its callback says so.
 `session.pause(deadline)` stops reading from a session and writing to it, after giving current work until the deadline to
 finish. The receive buffers of the two hosts then fill up, and TCP slows the sender down. `session.resume()` goes on.
 
+Tasks still run on a paused session. One given to `processTask` from another thread shares the session's queue with the
+messages, so those waiting there are sent along with it.
+
 Call `pause` from a thread that is not an IO thread, since it waits for the work of the session's IO thread to finish.
 
 ## Sharing an IO thread fairly
