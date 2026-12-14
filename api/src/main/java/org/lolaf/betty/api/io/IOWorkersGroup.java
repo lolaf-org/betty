@@ -56,7 +56,8 @@ public interface IOWorkersGroup extends Startable<IOWorkersGroup> {
     /**
      * Turns worker statistics on or off across the whole group at runtime.
      *
-     * @param enable true to collect
+     * @param enable true to collect; a no-op unless the group is started, and the next start begins from what the provider
+     *               gives it
      */
     void toggleIoWorkerStats(boolean enable);
 

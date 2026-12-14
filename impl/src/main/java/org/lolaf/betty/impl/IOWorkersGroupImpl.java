@@ -73,6 +73,9 @@ class IOWorkersGroupImpl implements IOWorkersGroup {
 
     @Override
     public void toggleIoWorkerStats(boolean enable) {
+        if (!isStarted()) {
+            return;
+        }
         for (IOWorkerImpl ioWorker : ioWorkers) {
             ioWorker.toggleIoWorkerStats(enable);
         }

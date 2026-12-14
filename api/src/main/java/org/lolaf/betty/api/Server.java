@@ -102,7 +102,8 @@ public interface Server extends Startable<Server> {
      * Toggle switch during runtime to enable or disable {@link IOWorkerStats} on active IOWorkers as configured
      * by {@link ServerBuilder#getIoWorkersGroup()} {@link IOWorkersGroupSettings#getIoWorkerStatisticsProvider()}
      *
-     * @param enabled true to collect, false to stop collecting
+     * @param enabled true to collect, false to stop collecting; a no-op while stopped, and the next start begins from
+     *                what the provider gives it
      */
     void enableIOWorkerStats(boolean enabled);
 

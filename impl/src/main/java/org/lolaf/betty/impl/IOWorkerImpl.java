@@ -15,9 +15,9 @@
  */
 package org.lolaf.betty.impl;
 
-import lombok.Builder;
+import lombok.AccessLevel;
 import lombok.Getter;
-import lombok.Value;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.lolaf.betty.api.BaseBuilder;
 import org.lolaf.betty.api.ClientBuilder;
@@ -40,12 +40,10 @@ import java.net.InetSocketAddress;
 import java.nio.channels.*;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -62,12 +60,14 @@ class IOWorkerImpl implements IOWorker {
     @Getter
     private final String group;
     private final Set<IOSessionImpl> registeredSessions;
+    // IO thread only: a session stopped by another thread leaves it on the next cycle
+    private final List<SecureIOSession> handshakingSessions;
     private final SelectStrategy selectStrategy;
     private final IOWorkersGroupSettings ioWorkersGroupSettings;
     private final Consumer<SelectionKey> selectKeyConsumer;
     private final IOWorkerStats ioWorkerStatistics;
     private final Runnable statsTask;
-    private final Map<IOSession, RingBufferStates> ioSessionRingBufferStates;
+    @Getter(AccessLevel.PACKAGE)
     private final Thread ioWorkerThread;
     private final ExponentialMovingAverage loadEma;
     // unbounded: two IO threads, each waiting for room in the queue of the other, would never wake up
@@ -84,10 +84,10 @@ class IOWorkerImpl implements IOWorker {
     private long acceptCpuTimeInNanos;
     private long connectCpuTimeInNanos;
     private int selectedKeysCounter;
-    private int pendingHandshakesCount;
     private volatile boolean enabledStatistics;
     private volatile boolean hasPendingCommands;
     private boolean commandsClosed;
+    @Getter(AccessLevel.PACKAGE)
     private Runnable selectorWakeupIfNeeded;
 
     IOWorkerImpl(String name, IOWorkersGroupSettings ioWorkersGroupSettings, IOWorkersGroupSettings.IOThreadGroup threadGroup) {
@@ -98,6 +98,7 @@ class IOWorkerImpl implements IOWorker {
                  int commandsPerCycle) {
         this.commandsPerCycle = commandsPerCycle;
         this.registeredSessions = Collections.synchronizedSet(new HashSet<>());
+        this.handshakingSessions = new ArrayList<>();
         this.name = "IO-worker-" + name;
         this.group = threadGroup.getName();
         this.running = new AtomicBoolean(false);
@@ -110,10 +111,10 @@ class IOWorkerImpl implements IOWorker {
         this.loadEma = loadBalancerRequiresLoadComputation
                 ? ExponentialMovingAverage.fromTimeWindow(ioWorkersGroupSettings.getWorkersLoadEMATimeWindow(), ioWorkerStatistics.getStatsResolution()) : null;
         this.statsTask = this::runStats;
-        this.ioSessionRingBufferStates = new ConcurrentHashMap<>();
         this.pendingCommands = new ConcurrentLinkedQueue<>();
         this.ioThreadPinning = new IOThreadPinning(CLibraryApi::get);
         this.requestedCpu = new AtomicReference<>();
+        this.selectorWakeupIfNeeded = IOWorkerImpl::noWakeup;
         ioWorkerThread = threadGroup.getThreadFactory().newThread(this::runLoop);
         ioWorkerThread.setName(this.name);
         ioWorkerThread.setDaemon(true);
@@ -124,33 +125,16 @@ class IOWorkerImpl implements IOWorker {
         return IO_WORKER_THREAD.get();
     }
 
+    private static void noWakeup() {
+        // the strategy never waits long enough to need one
+    }
+
     @Override
     public double getLoad() {
         if (loadEma == null) {
             throw new IllegalStateException("Worker load calculation is not enabled");
         }
         return loadEma.getEma();
-    }
-
-    /**
-     * Both buffer-full callbacks are invoked from whichever thread is producing into the session ring buffers, not
-     * from this worker's thread, and they race with the {@code put}/{@code remove} the migration does: a session being
-     * handed over to another worker has no state here between the detach and the attach. Missing the notification is
-     * harmless, it only feeds a statistic, whereas dereferencing the missing entry throws inside the producer's
-     * blocking offer and kills the writing thread mid-send.
-     */
-    private void onIOSessionTasksBufferFull(IOSession ioSession) {
-        RingBufferStates states = ioSessionRingBufferStates.get(ioSession);
-        if (states != null) {
-            states.getTasksBufferFull().set(true);
-        }
-    }
-
-    private void onIOSessionWritesBufferFull(IOSession ioSession) {
-        RingBufferStates states = ioSessionRingBufferStates.get(ioSession);
-        if (states != null) {
-            states.getWritesBufferFull().set(true);
-        }
     }
 
     void toggleIoWorkerStats(boolean enable) {
@@ -201,7 +185,7 @@ class IOWorkerImpl implements IOWorker {
                 optimizedSelector = selector;
             }
             FileDescriptorBoxingCheck.check(selector);
-            this.selectorWakeupIfNeeded = selectStrategy.wakeupAction(selector);
+            this.selectorWakeupIfNeeded = Objects.requireNonNullElse(selectStrategy.wakeupAction(selector), IOWorkerImpl::noWakeup);
         } catch (IOException ex) {
             throw new StartStopException(ex);
         }
@@ -237,10 +221,8 @@ class IOWorkerImpl implements IOWorker {
         if (isCollectingStatistics()) {
             IOStatsScheduler.getInstance().unregister(statsTask);
         }
-        if (selectorWakeupIfNeeded != null) {
-            // a strategy that parks in select() would otherwise only notice the stop on the next readiness event
-            selectorWakeupIfNeeded.run();
-        }
+        // a strategy that parks in select() would otherwise only notice the stop on the next readiness event
+        selectorWakeupIfNeeded.run();
         awaitIOWorkerThreadDeath();
         registeredSessions.clear();
         try {
@@ -285,7 +267,7 @@ class IOWorkerImpl implements IOWorker {
             return CompletableFuture.failedFuture(new IllegalStateException("Session " + session + " is not registered"));
         }
         CompletableFuture<Void> future = new CompletableFuture<>();
-        if (!submit(IOWorkerCommand.migration(CommandType.DETACH, (IOSessionImpl) session, (IOWorkerImpl) target, future))) {
+        if (!submit(new Detachment((IOSessionImpl) session, (IOWorkerImpl) target, future))) {
             future.completeExceptionally(stoppedException());
         }
         return future;
@@ -310,7 +292,7 @@ class IOWorkerImpl implements IOWorker {
      * @return false when the worker is stopping
      */
     boolean submitDisconnection(IOSessionImpl session, CountDownLatch disconnection) {
-        return submit(IOWorkerCommand.disconnection(session, disconnection));
+        return submit(new Disconnection(session, disconnection));
     }
 
     /**
@@ -321,7 +303,7 @@ class IOWorkerImpl implements IOWorker {
      * @return false when the worker is stopping
      */
     boolean submitPauseRequest(IOSessionImpl session, CountDownLatch applied) {
-        return submit(IOWorkerCommand.pauseRequest(session, applied));
+        return submit(new PauseRequest(session, applied));
     }
 
     /**
@@ -336,102 +318,35 @@ class IOWorkerImpl implements IOWorker {
         }
         // before submitting: the IO thread corrects it when the CPU is refused
         requestedCpu.set(cpu);
-        if (!submit(IOWorkerCommand.pinning(cpu))) {
+        if (!submit(new Pinning(cpu))) {
             requestedCpu.set(previousCpu);
         }
     }
 
     private void signalPendingCommands() {
         hasPendingCommands = true;
-        if (selectorWakeupIfNeeded != null) {
-            selectorWakeupIfNeeded.run();
-        }
+        selectorWakeupIfNeeded.run();
     }
 
     private IllegalStateException stoppedException() {
         return new IllegalStateException("IO worker " + name + " is stopped");
     }
 
-    private void onIOWorkerCommand(IOWorkerCommand cmd) {
+    private void run(IOWorkerCommand command) {
         try {
-            switch (cmd.type) {
-                case REGISTER:
-                    registerInternal(cmd.clientSession, cmd.socket, cmd.baseBuilder);
-                    break;
-                case CONNECT:
-                    connectInternal(cmd.socket, cmd.address, (ClientBuilder) cmd.baseBuilder);
-                    break;
-                case DETACH:
-                    handleDetach(cmd);
-                    break;
-                case ATTACH:
-                    handleAttach(cmd);
-                    break;
-                case DISCONNECT:
-                    handleDisconnect(cmd);
-                    break;
-                case PAUSE_OR_RESUME:
-                    handlePauseRequest(cmd);
-                    break;
-                case PIN:
-                    requestedCpu.compareAndSet(cmd.cpu, ioThreadPinning.pinTo(cmd.cpu));
-                    break;
-                default:
-                    throw new IllegalStateException("Unhandled command " + cmd.type);
-            }
-        } catch (Exception t) {
-            if (cmd.resultFuture != null) {
-                cmd.resultFuture.completeExceptionally(t);
-            } else if (cmd.socket != null) {
-                log.error("Failed to register socket {} on {}", cmd.socket, name, t);
-                closeQuietly(cmd.socket);
-            } else {
-                log.error("Failed to run {} on {}", cmd.type, name, t);
-            }
+            command.run();
+        } catch (Exception e) {
+            command.onFailure(e);
         }
     }
 
-    private void onIOWorkerCommandAfterStop(IOWorkerCommand cmd) {
-        switch (cmd.type) {
-            case REGISTER:
-            case CONNECT:
-                closeQuietly(cmd.socket);
-                break;
-            case DETACH:
-                // the session is still on this worker: stopSessions closes it next
-                cmd.resultFuture.completeExceptionally(stoppedException());
-                break;
-            case ATTACH:
-                cmd.resultFuture.completeExceptionally(stoppedException());
-                returnToOrigin(cmd.session, cmd.otherWorker);
-                break;
-            case DISCONNECT:
-                disconnectAfterStop(cmd);
-                break;
-            case PAUSE_OR_RESUME:
-                cmd.done.countDown();
-                break;
-            case PIN:
-                break;
-            default:
-                throw new IllegalStateException("Unhandled command " + cmd.type);
-        }
+    private boolean submitAttachment(IOSessionImpl session, IOWorkerImpl origin, CompletableFuture<Void> migration) {
+        return submit(new Attachment(session, origin, migration));
     }
 
-    private void disconnectAfterStop(IOWorkerCommand command) {
-        try {
-            handleDisconnect(command);
-        } catch (RuntimeException ex) {
-            log.error("Failed to disconnect IOSession {} on IO worker {} exit", command.session.getId(), name, ex);
-            command.done.countDown();
-        }
-    }
-
-    private void returnToOrigin(IOSessionImpl session, IOWorkerImpl origin) {
-        if (!origin.submit(IOWorkerCommand.migration(CommandType.ATTACH, session, this, new CompletableFuture<>()))) {
-            log.error("IOSession {} lost both its IO workers during a migration, closing it", session.getId());
-            session.closeNeverConnected();
-        }
+    private void onSocketRefused(SocketChannel socket, Exception e) {
+        log.error("Failed to register socket {} on {}", socket, name, e);
+        closeQuietly(socket);
     }
 
     private void closeQuietly(SocketChannel socket) {
@@ -442,47 +357,8 @@ class IOWorkerImpl implements IOWorker {
         }
     }
 
-    private void handleDetach(IOWorkerCommand command) throws IOException {
-        IOSessionImpl session = command.session;
-        session.detachFromIOWorker();
-        // Flush cancelled key from this selector before the channel is re-registered elsewhere.
-        selector.selectNow();
-        registeredSessions.remove(session);
-        ioSessionRingBufferStates.remove(session);
-        computeTrackReceiveTime();
-        if (!command.otherWorker.submit(IOWorkerCommand.migration(CommandType.ATTACH, session, this, command.resultFuture))) {
-            attach(session);
-            command.resultFuture.completeExceptionally(command.otherWorker.stoppedException());
-        }
-    }
-
-    private void handleDisconnect(IOWorkerCommand command) {
-        if (registeredSessions.contains(command.session)) {
-            command.session.flushThenDisconnect(command.done);
-        } else {
-            // migrating: only the session's own queue follows it to its next worker
-            command.session.queueDisconnection(command.done);
-        }
-    }
-
-    private void handlePauseRequest(IOWorkerCommand command) {
-        try {
-            if (command.session.isOnSelector(selector)) {
-                command.session.applyPauseRequest();
-            }
-        } finally {
-            command.done.countDown();
-        }
-    }
-
-    private void handleAttach(IOWorkerCommand command) throws IOException {
-        attach(command.session);
-        command.resultFuture.complete(null);
-    }
-
     private void attach(IOSessionImpl session) throws IOException {
-        session.attachToIOWorker(selector, selectorWakeupIfNeeded, this::onSessionStopped, this::onIOSessionTasksBufferFull,
-                this::onIOSessionWritesBufferFull, this.ioWorkerThread, this);
+        session.attachToIOWorker(this);
         addRegisteredSession(session);
         log.info("IOSession {} has been attached to IOWorker {}", session.getId(), this.getName());
         session.onAttached();
@@ -494,7 +370,6 @@ class IOWorkerImpl implements IOWorker {
             registeredSessions.add(session);
             session.onIOWorkerStatsEnabled(isCollectingStatistics());
         }
-        ioSessionRingBufferStates.put(session, new RingBufferStates());
         computeTrackReceiveTime();
         watchHandshake(session);
         if (!session.isStarted()) {
@@ -509,7 +384,7 @@ class IOWorkerImpl implements IOWorker {
      * @return false when this worker is stopping: the session stays here
      */
     boolean handOff(IOSessionImpl session, IOWorkerImpl target) {
-        return submit(IOWorkerCommand.migration(CommandType.DETACH, session, target, new CompletableFuture<>()));
+        return submit(new Detachment(session, target, new CompletableFuture<>()));
     }
 
     private void runLoop() {
@@ -521,7 +396,7 @@ class IOWorkerImpl implements IOWorker {
             closeCommands();
             // outside the lock: returning a session to its origin takes that worker's lock
             for (IOWorkerCommand command = pendingCommands.poll(); command != null; command = pendingCommands.poll()) {
-                onIOWorkerCommandAfterStop(command);
+                command.onWorkerStopped();
             }
             closePendingConnections();
             stopSessions();
@@ -580,10 +455,8 @@ class IOWorkerImpl implements IOWorker {
             if (trackReceiveTime) {
                 localReceiveTime = RECEIVE_TIME_NOT_TAKEN;
             }
-            if (pendingHandshakesCount > 0) {
-                // a peer that connects and then says nothing produces no readiness events, so a handshake left
-                // outstanding is only ever noticed by looking. Gated on the count so that a worker carrying no
-                // handshake - which is every worker, almost all of the time - pays one field read for it.
+            if (!handshakingSessions.isEmpty()) {
+                // a peer that connects and then says nothing produces no readiness events: only looking finds it
                 expireTimedOutHandshakes();
             }
         }
@@ -602,7 +475,7 @@ class IOWorkerImpl implements IOWorker {
             if (command == null) {
                 return;
             }
-            onIOWorkerCommand(command);
+            run(command);
         }
         // the rest waits for the next cycle, which must not park on it
         signalPendingCommands();
@@ -610,45 +483,40 @@ class IOWorkerImpl implements IOWorker {
 
     private void runStats() {
         IOWorkerStats reportedStatistics = enabledStatistics ? ioWorkerStatistics : IOWorkerStats.VoidIOWorkerStats.getInstance();
+        long acceptCpuTime = acceptCpuTimeInNanos;
+        long connectCpuTime = connectCpuTimeInNanos;
+        int selectedKeys = selectedKeysCounter;
+        resetStatsCounters();
+        long statsTime = System.currentTimeMillis();
+        reportedStatistics.onStatsCollectionStart(this, statsTime - statsTime % 1000);
+        reportedStatistics.onAcceptCPUTimeTaken(this, acceptCpuTime);
+        reportedStatistics.onConnectCPUTimeTaken(this, connectCpuTime);
+        reportedStatistics.onSelectedKeysCount(this, selectedKeys);
+        long sessionsCpuTime = reportSessions(reportedStatistics);
+        reportedStatistics.onStatsCollectionEnd(this);
+        if (isLoadMeasured()) {
+            loadEma.update(TimeUnit.NANOSECONDS.toMicros(acceptCpuTime + connectCpuTime + sessionsCpuTime));
+        }
+    }
+
+    private long reportSessions(IOWorkerStats reportedStatistics) {
+        long totalCpuTime = 0;
         synchronized (registeredSessions) {
-            AtomicLong totalCpuTimeTakenInNanos = new AtomicLong();
-            registeredSessions.forEach(s -> {
-                long statsTime = System.currentTimeMillis();
-                statsTime -= statsTime % 1000;
-                long localAcceptCpuTime = acceptCpuTimeInNanos;
-                long localConnectCpuTime = connectCpuTimeInNanos;
-                int localSelectedKeysCounter = selectedKeysCounter;
-                resetStatsCounters();
-                reportedStatistics.onStatsCollectionStart(this, statsTime);
-                IOSessionImpl.CpuTimeStats transferTo = s.onIOWorkerStats(new IOSessionImpl.CpuTimeStats());
-                reportedStatistics.onReadCPUTimeTaken(this, s, transferTo.getReadCpuTimeInNanos());
-                reportedStatistics.onWriteCPUTimeTaken(this, s, transferTo.getWriteCpuTimeInNanos());
-                reportedStatistics.onTasksCPUTimeTaken(this, s, transferTo.getTasksCpuTimeInNanos());
-                reportedStatistics.onAcceptCPUTimeTaken(this, localAcceptCpuTime);
-                reportedStatistics.onConnectCPUTimeTaken(this, localConnectCpuTime);
-                reportedStatistics.onSelectedKeysCount(this, localSelectedKeysCounter);
-                RingBufferStates ioSessionRingBufferState = ioSessionRingBufferStates.get(s);
-                if (ioSessionRingBufferState != null) {
-                    if (ioSessionRingBufferState.getWritesBufferFull().getAndSet(false)) {
-                        reportedStatistics.onSessionWritesRingBufferFull(this, s);
-                    }
-                    if (ioSessionRingBufferState.getTasksBufferFull().getAndSet(false)) {
-                        reportedStatistics.onSessionTasksRingBufferFull(this, s);
-                    }
+            for (IOSessionImpl session : registeredSessions) {
+                CpuTimeStats cpuTimes = session.onIOWorkerStats(new CpuTimeStats());
+                reportedStatistics.onReadCPUTimeTaken(this, session, cpuTimes.getReadCpuTimeInNanos());
+                reportedStatistics.onWriteCPUTimeTaken(this, session, cpuTimes.getWriteCpuTimeInNanos());
+                reportedStatistics.onTasksCPUTimeTaken(this, session, cpuTimes.getTasksCpuTimeInNanos());
+                if (session.getAndClearWritesQueueFull()) {
+                    reportedStatistics.onSessionWritesRingBufferFull(this, session);
                 }
-                if (isLoadMeasured()) {
-                    totalCpuTimeTakenInNanos.getAndAdd(localAcceptCpuTime
-                            + localConnectCpuTime
-                            + transferTo.getReadCpuTimeInNanos()
-                            + transferTo.getWriteCpuTimeInNanos()
-                            + transferTo.getTasksCpuTimeInNanos());
+                if (session.getAndClearTasksQueueFull()) {
+                    reportedStatistics.onSessionTasksRingBufferFull(this, session);
                 }
-                reportedStatistics.onStatsCollectionEnd(this);
-            });
-            if (isLoadMeasured()) {
-                loadEma.update(TimeUnit.NANOSECONDS.toMicros(totalCpuTimeTakenInNanos.get()));
+                totalCpuTime += cpuTimes.getReadCpuTimeInNanos() + cpuTimes.getWriteCpuTimeInNanos() + cpuTimes.getTasksCpuTimeInNanos();
             }
         }
+        return totalCpuTime;
     }
 
     private void onSelectionKey(SelectionKey key) {
@@ -771,7 +639,7 @@ class IOWorkerImpl implements IOWorker {
             connectInternal(socket, address, clientBuilder);
             return;
         }
-        if (!running.get() || !submit(IOWorkerCommand.connection(socket, address, clientBuilder))) {
+        if (!running.get() || !submit(new Connection(socket, address, clientBuilder))) {
             throw new IOException("IO worker " + name + " is not running");
         }
     }
@@ -782,40 +650,27 @@ class IOWorkerImpl implements IOWorker {
             registerInternal(clientSession, socket, baseBuilder);
             return;
         }
-        if (!running.get() || !submit(IOWorkerCommand.registration(clientSession, socket, baseBuilder))) {
+        if (!running.get() || !submit(new Registration(clientSession, socket, baseBuilder))) {
             throw new IOException("IO worker " + name + " is not running");
         }
     }
 
-    /**
-     * Closes any secure session whose handshake has run out of time. Kept off the run loop's normal path by
-     * {@link #pendingHandshakesCount}, and iterating under the monitor as every other traversal of
-     * {@link #registeredSessions} does - it is a synchronized set, which makes single operations atomic and leaves
-     * iteration to the caller.
-     */
     private void expireTimedOutHandshakes() {
         long nowInNanos = System.nanoTime();
-        List<SecureIOSession> handshaking = null;
-        synchronized (registeredSessions) {
-            for (IOSessionImpl session : registeredSessions) {
-                if (session instanceof SecureIOSession && ((SecureIOSession) session).isHandshaking()) {
-                    if (handshaking == null) {
-                        handshaking = new ArrayList<>();
-                    }
-                    handshaking.add((SecureIOSession) session);
-                }
+        // backwards: a listener told of a timeout may open a connection, which adds its session at the end
+        for (int i = handshakingSessions.size() - 1; i >= 0; i--) {
+            SecureIOSession session = handshakingSessions.get(i);
+            if (session.isHandshaking() && session.isStarted()) {
+                session.expireHandshakeIfTimedOut(nowInNanos);
+            } else {
+                handshakingSessions.remove(i);
             }
-        }
-        // outside the monitor: expiring one closes it, which removes it from registeredSessions
-        pendingHandshakesCount = handshaking == null ? 0 : handshaking.size();
-        if (handshaking != null) {
-            handshaking.forEach(session -> session.expireHandshakeIfTimedOut(nowInNanos));
         }
     }
 
     private void watchHandshake(IOSessionImpl session) {
         if (session instanceof SecureIOSession && ((SecureIOSession) session).isHandshaking()) {
-            pendingHandshakesCount++;
+            handshakingSessions.add((SecureIOSession) session);
         }
     }
 
@@ -839,8 +694,7 @@ class IOWorkerImpl implements IOWorker {
             ((SecureIOSession) ioSession).handOffAfterHandshake(handOffTarget);
         }
         try {
-            if (ioSession.start(selector, selectorWakeupIfNeeded, this::onSessionStopped, this::onIOSessionTasksBufferFull,
-                    this::onIOSessionWritesBufferFull, ioWorkerThread, this)) {
+            if (ioSession.start(this)) {
                 if (!ioSession.isStarted()) {
                     // stopped from inside start, by a failed TLS handshake or a stop() in onConnected: already cleaned up
                     return;
@@ -881,9 +735,8 @@ class IOWorkerImpl implements IOWorker {
                 : new SecureIOSession(clientSession, socket, baseBuilder, ioSettingsForSession, remoteSessionsFilter, sharedIOBufferPool);
     }
 
-    private void onSessionStopped(IOSession ioSession) {
+    void onSessionStopped(IOSession ioSession) {
         registeredSessions.remove(ioSession);
-        ioSessionRingBufferStates.remove(ioSession);
         computeTrackReceiveTime();
     }
 
@@ -898,52 +751,193 @@ class IOWorkerImpl implements IOWorker {
         return name + ", sessionsCount=" + registeredSessions.size();
     }
 
-    private enum CommandType {
-        REGISTER, CONNECT, DETACH, ATTACH, DISCONNECT, PAUSE_OR_RESUME, PIN
+    /**
+     * What another thread asks of this worker, always handled on the IO thread: {@link #run}, or
+     * {@link #onWorkerStopped} instead once the worker no longer selects.
+     */
+    private interface IOWorkerCommand {
+
+        void run() throws IOException;
+
+        void onFailure(Exception e);
+
+        void onWorkerStopped();
     }
 
-    @Value
-    private static class RingBufferStates {
-        AtomicBoolean writesBufferFull = new AtomicBoolean();
-        AtomicBoolean tasksBufferFull = new AtomicBoolean();
-    }
-
-    @Builder
-    private static final class IOWorkerCommand {
-        private final CommandType type;
-        // the target of a DETACH, the origin of an ATTACH
-        private final IOWorkerImpl otherWorker;
-        private final IOSessionImpl session;
-        private final CompletableFuture<Void> resultFuture;
-        private final CountDownLatch done;
+    @RequiredArgsConstructor
+    private final class Registration implements IOWorkerCommand {
         private final boolean clientSession;
         private final SocketChannel socket;
-        private final InetSocketAddress address;
         private final BaseBuilder baseBuilder;
+
+        @Override
+        public void run() throws IOException {
+            registerInternal(clientSession, socket, baseBuilder);
+        }
+
+        @Override
+        public void onFailure(Exception e) {
+            onSocketRefused(socket, e);
+        }
+
+        @Override
+        public void onWorkerStopped() {
+            closeQuietly(socket);
+        }
+    }
+
+    @RequiredArgsConstructor
+    private final class Connection implements IOWorkerCommand {
+        private final SocketChannel socket;
+        private final InetSocketAddress address;
+        private final ClientBuilder clientBuilder;
+
+        @Override
+        public void run() {
+            connectInternal(socket, address, clientBuilder);
+        }
+
+        @Override
+        public void onFailure(Exception e) {
+            onSocketRefused(socket, e);
+        }
+
+        @Override
+        public void onWorkerStopped() {
+            closeQuietly(socket);
+        }
+    }
+
+    @RequiredArgsConstructor
+    private final class Detachment implements IOWorkerCommand {
+        private final IOSessionImpl session;
+        private final IOWorkerImpl target;
+        private final CompletableFuture<Void> migration;
+
+        @Override
+        public void run() throws IOException {
+            session.detachFromIOWorker();
+            // Flush cancelled key from this selector before the channel is re-registered elsewhere.
+            selector.selectNow();
+            registeredSessions.remove(session);
+            handshakingSessions.remove(session);
+            computeTrackReceiveTime();
+            if (!target.submitAttachment(session, IOWorkerImpl.this, migration)) {
+                attach(session);
+                migration.completeExceptionally(target.stoppedException());
+            }
+        }
+
+        @Override
+        public void onFailure(Exception e) {
+            migration.completeExceptionally(e);
+        }
+
+        @Override
+        public void onWorkerStopped() {
+            // the session is still on this worker: stopSessions closes it next
+            migration.completeExceptionally(stoppedException());
+        }
+    }
+
+    @RequiredArgsConstructor
+    private final class Attachment implements IOWorkerCommand {
+        private final IOSessionImpl session;
+        private final IOWorkerImpl origin;
+        private final CompletableFuture<Void> migration;
+
+        @Override
+        public void run() throws IOException {
+            attach(session);
+            migration.complete(null);
+        }
+
+        @Override
+        public void onFailure(Exception e) {
+            migration.completeExceptionally(e);
+        }
+
+        @Override
+        public void onWorkerStopped() {
+            migration.completeExceptionally(stoppedException());
+            if (!origin.submitAttachment(session, IOWorkerImpl.this, new CompletableFuture<>())) {
+                log.error("IOSession {} lost both its IO workers during a migration, closing it", session.getId());
+                session.closeNeverConnected();
+            }
+        }
+    }
+
+    @RequiredArgsConstructor
+    private final class Disconnection implements IOWorkerCommand {
+        private final IOSessionImpl session;
+        private final CountDownLatch done;
+
+        @Override
+        public void run() {
+            if (registeredSessions.contains(session)) {
+                session.flushThenDisconnect(done);
+            } else {
+                // migrating: only the session's own queue follows it to its next worker
+                session.queueDisconnection(done);
+            }
+        }
+
+        @Override
+        public void onFailure(Exception e) {
+            log.error("Failed to disconnect IOSession {} on IO worker {}", session.getId(), name, e);
+            done.countDown();
+        }
+
+        @Override
+        public void onWorkerStopped() {
+            IOWorkerImpl.this.run(this);
+        }
+    }
+
+    @RequiredArgsConstructor
+    private final class PauseRequest implements IOWorkerCommand {
+        private final IOSessionImpl session;
+        private final CountDownLatch done;
+
+        @Override
+        public void run() {
+            try {
+                if (session.isOnSelector(selector)) {
+                    session.applyPauseRequest();
+                }
+            } finally {
+                done.countDown();
+            }
+        }
+
+        @Override
+        public void onFailure(Exception e) {
+            log.error("Failed to pause or resume IOSession {} on IO worker {}", session.getId(), name, e);
+        }
+
+        @Override
+        public void onWorkerStopped() {
+            done.countDown();
+        }
+    }
+
+    @RequiredArgsConstructor
+    private final class Pinning implements IOWorkerCommand {
         private final Integer cpu;
 
-        static IOWorkerCommand pinning(Integer cpu) {
-            return builder().type(CommandType.PIN).cpu(cpu).build();
+        @Override
+        public void run() {
+            requestedCpu.compareAndSet(cpu, ioThreadPinning.pinTo(cpu));
         }
 
-        static IOWorkerCommand migration(CommandType type, IOSessionImpl session, IOWorkerImpl otherWorker, CompletableFuture<Void> resultFuture) {
-            return builder().type(type).session(session).otherWorker(otherWorker).resultFuture(resultFuture).build();
+        @Override
+        public void onFailure(Exception e) {
+            log.error("Failed to pin IO worker {} to CPU {}", name, cpu, e);
         }
 
-        static IOWorkerCommand disconnection(IOSessionImpl session, CountDownLatch disconnection) {
-            return builder().type(CommandType.DISCONNECT).session(session).done(disconnection).build();
-        }
-
-        static IOWorkerCommand pauseRequest(IOSessionImpl session, CountDownLatch applied) {
-            return builder().type(CommandType.PAUSE_OR_RESUME).session(session).done(applied).build();
-        }
-
-        static IOWorkerCommand registration(boolean clientSession, SocketChannel socket, BaseBuilder baseBuilder) {
-            return builder().type(CommandType.REGISTER).clientSession(clientSession).socket(socket).baseBuilder(baseBuilder).build();
-        }
-
-        static IOWorkerCommand connection(SocketChannel socket, InetSocketAddress address, ClientBuilder clientBuilder) {
-            return builder().type(CommandType.CONNECT).socket(socket).address(address).baseBuilder(clientBuilder).build();
+        @Override
+        public void onWorkerStopped() {
+            // the thread is ending
         }
     }
 }

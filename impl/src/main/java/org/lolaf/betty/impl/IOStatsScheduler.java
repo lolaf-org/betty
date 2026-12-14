@@ -34,13 +34,13 @@ public class IOStatsScheduler {
 
     private static IOStatsScheduler INSTANCE;
     private final Map<Runnable, ScheduledFuture<?>> tasks;
-    private ScheduledExecutorService ioStatsScheduler;
+    private final ScheduledExecutorService executorService;
 
     /**
      * Public only because {@link #getInstance()} has to build one; there is no reason for a second scheduler.
      */
     public IOStatsScheduler() {
-        this.ioStatsScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        this.executorService = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "betty-stats-scheduler");
             t.setDaemon(true);
             t.setUncaughtExceptionHandler((t1, e) -> log.error("Uncaught exception occurred in thread {}", t1, e));
@@ -76,7 +76,7 @@ public class IOStatsScheduler {
         if (tasks.containsKey(statsTask)) {
             return;
         }
-        tasks.put(statsTask, ioStatsScheduler.scheduleAtFixedRate(statsTask, calculateInitialStatsDelay(resolution), resolution.toMillis(), TimeUnit.MILLISECONDS));
+        tasks.put(statsTask, executorService.scheduleAtFixedRate(statsTask, calculateInitialStatsDelay(resolution), resolution.toMillis(), TimeUnit.MILLISECONDS));
     }
 
     /**

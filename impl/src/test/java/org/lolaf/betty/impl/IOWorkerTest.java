@@ -33,6 +33,7 @@ import org.lolaf.ringos.idling.*;
 
 import javax.net.ssl.SSLHandshakeException;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.StandardSocketOptions;
 import java.nio.ByteBuffer;
@@ -781,6 +782,62 @@ class IOWorkerTest {
     }
 
     @Test
+    void handshakesStartedWhenOthersTimeOutTimeOutToo() throws Exception {
+        startWorker("tls-reconnecting-worker");
+        int reconnections = 3;
+        AtomicInteger attempts = new AtomicInteger();
+        List<IOSession> timedOut = new CopyOnWriteArrayList<>();
+        IOEventsListener listener = new CountingListener() {
+            @Override
+            public void onFailedSSLHandshake(IOSession session, SSLHandshakeException e) {
+                timedOut.add(session);
+                if (attempts.getAndIncrement() < reconnections) {
+                    registerWithASilentPeer(this, Duration.ofMillis(100));
+                }
+            }
+        };
+
+        registerWithASilentPeer(listener, Duration.ofMillis(100));
+        registerWithASilentPeer(listener, Duration.ofMillis(100));
+
+        await().until(() -> timedOut.size() == 2 + reconnections && worker.getRegisteredSessionsCount() == 0);
+        assertThat(timedOut).as("each is reported once").doesNotHaveDuplicates();
+    }
+
+    @Test
+    void aHandshakeStoppedBeforeItsDeadlineIsNotReportedAsTimedOut() throws Exception {
+        startWorker("tls-stopped-worker");
+        List<IOSession> timedOut = new CopyOnWriteArrayList<>();
+        IOEventsListener listener = new CountingListener() {
+            @Override
+            public void onFailedSSLHandshake(IOSession session, SSLHandshakeException e) {
+                timedOut.add(session);
+            }
+        };
+        registerWithASilentPeer(listener, Duration.ofMillis(500));
+        await().until(() -> worker.getRegisteredSessionsCount() == 1);
+        IOSession stopped = worker.getRegisteredSessions().get(0);
+        registerWithASilentPeer(listener, Duration.ofMillis(800));
+
+        stopped.stop(Deadline.immediate());
+
+        await().until(() -> !timedOut.isEmpty());
+        assertThat(timedOut).doesNotContain(stopped);
+    }
+
+    private void registerWithASilentPeer(IOEventsListener listener, Duration handshakeTimeout) {
+        try {
+            SocketChannel socket = SocketChannel.open(peerListener.getLocalAddress());
+            otherChannels.add(socket);
+            worker.register(true, socket, clientBuilder(listener).toBuilder()
+                    .SSLSettings(SSLSettings.builder().sslContext(AbstractTest.getClientSSLContext()).handshakeTimeout(handshakeTimeout).build())
+                    .build());
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    @Test
     void aSessionStoppedInOnConnectedIsNotLeftRegistered() throws Exception {
         startWorker("stopped-on-connect-worker");
         registeredSocket = SocketChannel.open(peerListener.getLocalAddress());
@@ -1053,6 +1110,101 @@ class IOWorkerTest {
         worker.stop(Deadline.immediate());
 
         assertThat(sessions).allSatisfy(session -> assertThat(session.whenDisconnected().toCompletableFuture()).isCompleted());
+    }
+
+    @Test
+    void socketsStillQueuedWhenTheWorkerStopsAreClosed() throws Exception {
+        worker = startWorkerRunningOneCommandPerCycle("queued-sockets");
+        SocketChannel toRegister = SocketChannel.open(peerListener.getLocalAddress());
+        SocketChannel toConnect = SocketChannel.open();
+        otherChannels.addAll(List.of(toRegister, toConnect));
+        holdIOThreadWithACommandQueued(worker);
+        worker.register(true, toRegister, clientBuilder(new CountingListener()));
+        worker.connect(toConnect, (InetSocketAddress) peerListener.getLocalAddress(), clientBuilder(new CountingListener()));
+
+        worker.stop(Deadline.immediate());
+
+        assertThat(toRegister.isOpen()).isFalse();
+        assertThat(toConnect.isOpen()).isFalse();
+    }
+
+    @Test
+    void aMigrationStillQueuedWhenTheWorkerStopsFailsAndItsSessionIsDisconnected() throws Exception {
+        worker = startWorkerRunningOneCommandPerCycle("queued-migration");
+        IOWorkerImpl target = startOtherWorker("queued-migration-target");
+        IOSession session = registerOtherSession(worker, new CountingListener());
+        holdIOThreadWithACommandQueued(worker);
+        CompletableFuture<Void> migration = worker.migrateIOSession(session, target);
+
+        worker.stop(Deadline.immediate());
+
+        assertThat(migration).isCompletedExceptionally();
+        assertThat(session.whenDisconnected().toCompletableFuture()).isCompleted();
+        assertThat(target.getRegisteredSessionsCount()).isZero();
+    }
+
+    @Test
+    void aSessionWhoseTargetStopsBeforeTakingItGoesBackToItsWorker() throws Exception {
+        startWorker("return-source");
+        IOSession session = registerSession(new CountingListener());
+        IOWorkerImpl target = startWorkerRunningOneCommandPerCycle("return-target");
+        otherWorkers.add(target);
+        holdIOThreadWithACommandQueued(target);
+        CompletableFuture<Void> migration = worker.migrateIOSession(session, target);
+        await().until(() -> worker.getRegisteredSessionsCount() == 0);
+
+        target.stop(Deadline.immediate());
+
+        assertThat(migration).isCompletedExceptionally();
+        await().until(() -> worker.getRegisteredSessions().contains(session));
+        session.send(new byte[3]);
+        assertThat(peer.read(ByteBuffer.allocate(3))).isEqualTo(3);
+    }
+
+    @Test
+    void aSessionThatLosesBothItsWorkersDuringAMoveIsClosed() throws Exception {
+        startWorker("lost-source");
+        IOSession session = registerSession(new CountingListener());
+        IOWorkerImpl target = startWorkerRunningOneCommandPerCycle("lost-target");
+        otherWorkers.add(target);
+        holdIOThreadWithACommandQueued(target);
+        CompletableFuture<Void> migration = worker.migrateIOSession(session, target);
+        await().until(() -> worker.getRegisteredSessionsCount() == 0);
+        worker.stop(Deadline.immediate());
+
+        target.stop(Deadline.immediate());
+
+        assertThat(migration).isCompletedExceptionally();
+        assertThat(session.whenDisconnected().toCompletableFuture()).isCompleted();
+        assertThat(registeredSocket.isOpen()).isFalse();
+    }
+
+    @Test
+    void aPauseStillQueuedWhenTheWorkerStopsReturns() throws Exception {
+        worker = startWorkerRunningOneCommandPerCycle("queued-pause");
+        IOSession session = registerOtherSession(worker, new CountingListener());
+        holdIOThreadWithACommandQueued(worker);
+        Thread pauser = startDaemon(() -> session.pause(Deadline.immediate()));
+        await().until(() -> pauser.getState() == Thread.State.WAITING);
+
+        worker.stop(Deadline.immediate());
+
+        pauser.join(10_000);
+        assertThat(pauser.isAlive()).isFalse();
+    }
+
+    private static IOWorkerImpl startWorkerRunningOneCommandPerCycle(String name) {
+        return new IOWorkerImpl(name, IOWorkersGroupSettings.builder().id(name).build(),
+                IOWorkersGroupSettings.IOThreadGroup.builder().build(), 1).start();
+    }
+
+    /**
+     * The queued command is the only one the worker still runs if it is stopped while held: those queued next are drained.
+     */
+    private void holdIOThreadWithACommandQueued(IOWorkerImpl held) throws Exception {
+        IOSessionImpl holder = (IOSessionImpl) registerOtherSession(held, new CountingListener());
+        holdIOThread(holder, new CountDownLatch(1));
+        held.submitPauseRequest(holder, new CountDownLatch(1));
     }
 
     @Test

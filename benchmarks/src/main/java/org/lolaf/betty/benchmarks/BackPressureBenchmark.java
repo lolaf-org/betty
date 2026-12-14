@@ -59,6 +59,7 @@ import java.util.concurrent.locks.LockSupport;
 @Fork(value = 1, jvmArgsPrepend = {
         "--add-opens", "java.base/sun.nio.ch=ALL-UNNAMED",
         "--add-opens", "java.base/jdk.internal.misc=ALL-UNNAMED",
+        "-XX:-RestrictContended", "-XX:ContendedPaddingWidth=64",
         "-Xmx8g", "-Xms8g"})
 @State(Scope.Benchmark)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
