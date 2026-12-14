@@ -23,12 +23,18 @@ import org.lolaf.betty.api.io.IOWorkerLoadBalancer;
 import org.lolaf.betty.api.io.IOWorkersGroup;
 import org.lolaf.betty.api.lb.MinIOThreadLoadSessionLoadBalancer;
 import org.lolaf.betty.api.lb.MinRegisteredSessionLoadBalancer;
+import org.lolaf.betty.api.settings.IOSettings;
 import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
 import org.lolaf.betty.api.stats.IOWorkerStats;
 
 import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -39,15 +45,20 @@ import static org.mockito.Mockito.doAnswer;
 class IOWorkerStatsTest extends AbstractTest {
 
     private static final Duration RESOLUTION = Duration.ofMillis(50);
+    private static final int QUEUE_SIZE = 4;
 
     private final AtomicInteger collections;
     private final AtomicLong readTime;
+    private final List<IOWorker> fullWritesQueues;
+    private final List<IOWorker> fullTasksQueues;
     private volatile boolean failing;
     private IOWorkersGroup serverGroup;
 
     IOWorkerStatsTest() {
         this.collections = new AtomicInteger();
         this.readTime = new AtomicLong();
+        this.fullWritesQueues = new CopyOnWriteArrayList<>();
+        this.fullTasksQueues = new CopyOnWriteArrayList<>();
         this.failing = false;
     }
 
@@ -124,6 +135,82 @@ class IOWorkerStatsTest extends AbstractTest {
         });
     }
 
+    @Test
+    void aFullWritesQueueIsReportedOnceThenAgainWhenItFillsAgain() throws Exception {
+        connectWithSmallQueueTo(1);
+
+        fillQueueAndAwaitReport(() -> serverClientIOsession.send(new byte[8]), fullWritesQueues, 1);
+        fillQueueAndAwaitReport(() -> serverClientIOsession.send(new byte[8]), fullWritesQueues, 2);
+
+        assertThat(fullTasksQueues).isEmpty();
+    }
+
+    @Test
+    void aFullTasksQueueIsReportedOnceThenAgainWhenItFillsAgain() throws Exception {
+        connectWithSmallQueueTo(1);
+
+        fillQueueAndAwaitReport(this::queueEmptyTask, fullTasksQueues, 1);
+        fillQueueAndAwaitReport(this::queueEmptyTask, fullTasksQueues, 2);
+
+        assertThat(fullWritesQueues).isEmpty();
+    }
+
+    @Test
+    void aFullQueueIsReportedByTheWorkerTheSessionMovedTo() throws Exception {
+        connectWithSmallQueueTo(2);
+        IOWorker origin = serverGroup.getIOWorkers().stream()
+                .filter(worker -> worker.getRegisteredSessions().contains(serverClientIOsession)).findFirst().orElseThrow();
+        IOWorker target = serverGroup.getIOWorkers().stream().filter(worker -> worker != origin).findFirst().orElseThrow();
+        origin.migrateIOSession(serverClientIOsession, target).get(10, TimeUnit.SECONDS);
+
+        fillQueueAndAwaitReport(() -> serverClientIOsession.send(new byte[8]), fullWritesQueues, 1);
+
+        assertThat(fullWritesQueues).containsExactly(target);
+    }
+
+    private void queueEmptyTask() {
+        serverClientIOsession.processTask(() -> {
+        });
+    }
+
+    private void fillQueueAndAwaitReport(Runnable queueOne, List<IOWorker> reports, int expectedReports) throws Exception {
+        CountDownLatch ioThreadReleased = new CountDownLatch(1);
+        CountDownLatch ioThreadBlocked = new CountDownLatch(1);
+        serverClientIOsession.processTask(() -> {
+            ioThreadBlocked.countDown();
+            awaitRelease(ioThreadReleased);
+        });
+        Thread producer = new Thread(() -> IntStream.rangeClosed(0, QUEUE_SIZE).forEach(i -> queueOne.run()));
+        try {
+            assertThat(ioThreadBlocked.await(10, TimeUnit.SECONDS)).isTrue();
+            producer.start();
+
+            await().until(() -> reports.size() >= expectedReports);
+            int collectionsBefore = collections.get();
+            await().untilAtomic(collections, greaterThan(collectionsBefore + 3));
+            assertThat(reports).hasSize(expectedReports);
+        } finally {
+            ioThreadReleased.countDown();
+        }
+        producer.join(10_000);
+        assertThat(producer.isAlive()).isFalse();
+    }
+
+    private static void awaitRelease(CountDownLatch released) {
+        try {
+            released.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void connectWithSmallQueueTo(int workers) {
+        setupTestEnvAndWaitForConnections(getTestClientBuilder(),
+                serverBuilderWith(MinRegisteredSessionLoadBalancer.getInstance(), true, workers).toBuilder()
+                        .ioSettings(IOSettings.builder().multiThreadedWriteAPICalls(true).tasksRingBufferSize(QUEUE_SIZE).build())
+                        .build());
+    }
+
     private void assertNoMoreCollections() {
         await().pollDelay(RESOLUTION).until(() -> true);
         int collectionsBefore = collections.get();
@@ -136,9 +223,14 @@ class IOWorkerStatsTest extends AbstractTest {
     }
 
     private ServerBuilder serverBuilderWith(IOWorkerLoadBalancer loadBalancer, boolean enabledByDefault) {
+        return serverBuilderWith(loadBalancer, enabledByDefault, 1);
+    }
+
+    private ServerBuilder serverBuilderWith(IOWorkerLoadBalancer loadBalancer, boolean enabledByDefault, int workers) {
         serverGroup = IOWorkersGroupSettings.builder()
                 .id("stats-" + port)
                 .ioWorkerLoadBalancer(loadBalancer)
+                .ioThreadGroup(IOWorkersGroupSettings.IOThreadGroup.builder().ioThreadCount(workers).build())
                 .workersLoadEMATimeWindow(Duration.ofMillis(500))
                 .ioWorkerStatisticsProvider(worker -> new CountingStats(enabledByDefault))
                 .build()
@@ -175,6 +267,16 @@ class IOWorkerStatsTest extends AbstractTest {
         @Override
         public void onReadCPUTimeTaken(IOWorker ioWorker, IOSession ioSession, long cpuTimeTakenInNanos) {
             readTime.addAndGet(cpuTimeTakenInNanos);
+        }
+
+        @Override
+        public void onSessionWritesRingBufferFull(IOWorker ioWorker, IOSession ioSession) {
+            fullWritesQueues.add(ioWorker);
+        }
+
+        @Override
+        public void onSessionTasksRingBufferFull(IOWorker ioWorker, IOSession ioSession) {
+            fullTasksQueues.add(ioWorker);
         }
     }
 }

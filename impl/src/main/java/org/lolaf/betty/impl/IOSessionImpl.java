@@ -77,6 +77,8 @@ class IOSessionImpl implements IOSession {
         }
     };
     private final RingBuffer<IOThreadRequest> ioThreadRequests;
+    private final RetryStrategy ioThreadSocketWriteRequestsRetryStrategy;
+    private final RetryStrategy ioThreadTaskRequestsRetryStrategy;
     @Getter(AccessLevel.PACKAGE)
     private final SocketChannel socket;
     @Getter
@@ -113,8 +115,6 @@ class IOSessionImpl implements IOSession {
     private volatile ConnectionState connectionState;
     private boolean insideWriteCycle;
     private Thread ioWorkerThread;
-    private RetryStrategy ioThreadSocketWriteRequestsRetryStrategy;
-    private RetryStrategy ioThreadTaskRequestsRetryStrategy;
     @Getter(AccessLevel.PACKAGE)
     private IOStats activeIOStats;
     @Getter
@@ -136,6 +136,8 @@ class IOSessionImpl implements IOSession {
     // what was last asked, which the IO thread copies to the plain field the writes read
     private volatile boolean pauseRequested;
     private boolean paused;
+    private volatile boolean foundFullByWrite;
+    private volatile boolean foundFullByTask;
     @Getter(AccessLevel.PACKAGE)
     private IOWorkerImpl ownerWorker;
 
@@ -161,6 +163,8 @@ class IOSessionImpl implements IOSession {
         this.ioThreadRequests = ioSettings.isMultiThreadedWriteAPICalls() || orderedWrites
                 ? RingBufferFactory.build(RingBufferFactory.AccessType.SINGLE_CONSUMER_MULTI_PRODUCER, ioSettings.getTasksRingBufferSize(), IOThreadRequest::new)
                 : RingBufferFactory.build(RingBufferFactory.AccessType.SINGLE_CONSUMER_SINGLE_PRODUCER, ioSettings.getTasksRingBufferSize(), IOThreadRequest::new);
+        this.ioThreadSocketWriteRequestsRetryStrategy = getRetryStrategy(this::onQueueFoundFullByWrite);
+        this.ioThreadTaskRequestsRetryStrategy = getRetryStrategy(this::onQueueFoundFullByTask);
         this.ioBufferPool = sharedIOBufferPool != null ? sharedIOBufferPool : ioSettings.getWriteIoBufferPoolSettings().newInstance();
         this.sharedIOBufferPool = sharedIOBufferPool != null;
         this.readBufferAllocator = ioSettings.isReadDirectBuffer() ? ByteBuffer::allocateDirect : ByteBuffer::allocate;
@@ -211,15 +215,14 @@ class IOSessionImpl implements IOSession {
         }
     }
 
-    private RetryStrategy getRetryStrategy(Consumer<IOSession> ringBufferFullConsumer) {
+    private RetryStrategy getRetryStrategy(Runnable onQueueFull) {
         return new RetryStrategy() {
             private final BackoffIdleStrategy idleStrategy = new BackoffIdleStrategy();
-            private final IOSessionImpl ioSession = IOSessionImpl.this;
 
             @Override
             public void reset() {
                 idleStrategy.reset();
-                ringBufferFullConsumer.accept(ioSession);
+                onQueueFull.run();
             }
 
             @Override
@@ -232,6 +235,37 @@ class IOSessionImpl implements IOSession {
                 return connectionState != ConnectionState.DISCONNECTED && ioWorkerThread.isAlive();
             }
         };
+    }
+
+    private void onQueueFoundFullByWrite() {
+        // written once per collection at most: the IO thread reads fields beside it
+        if (!foundFullByWrite) {
+            foundFullByWrite = true;
+        }
+    }
+
+    private void onQueueFoundFullByTask() {
+        if (!foundFullByTask) {
+            foundFullByTask = true;
+        }
+    }
+
+    /**
+     * Whether a write found the queue full since the last call.
+     */
+    boolean takeFoundFullByWrite() {
+        boolean found = foundFullByWrite;
+        foundFullByWrite = false;
+        return found;
+    }
+
+    /**
+     * Whether a task found the queue full since the last call.
+     */
+    boolean takeFoundFullByTask() {
+        boolean found = foundFullByTask;
+        foundFullByTask = false;
+        return found;
     }
 
     void toggleIoStats(boolean enable) {
@@ -389,8 +423,6 @@ class IOSessionImpl implements IOSession {
 
     void attachToIOWorker(IOWorkerImpl ioWorker) throws IOException {
         this.ownerWorker = ioWorker;
-        this.ioThreadTaskRequestsRetryStrategy = getRetryStrategy(ioWorker::onIOSessionTasksBufferFull);
-        this.ioThreadSocketWriteRequestsRetryStrategy = getRetryStrategy(ioWorker::onIOSessionWritesBufferFull);
         this.ioWorkerThread = ioWorker.getIoWorkerThread();
         this.wakeupSelectorIfNeeded = ioWorker.getSelectorWakeupIfNeeded();
         this.selectionKey = socket.register(ioWorker.getSelector(), 0, this);

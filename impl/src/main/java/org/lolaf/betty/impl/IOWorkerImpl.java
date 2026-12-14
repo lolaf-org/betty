@@ -18,7 +18,6 @@ package org.lolaf.betty.impl;
 import lombok.AccessLevel;
 import lombok.Builder;
 import lombok.Getter;
-import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
 import org.lolaf.betty.api.BaseBuilder;
 import org.lolaf.betty.api.ClientBuilder;
@@ -41,7 +40,6 @@ import java.net.InetSocketAddress;
 import java.nio.channels.*;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -68,7 +66,6 @@ class IOWorkerImpl implements IOWorker {
     private final Consumer<SelectionKey> selectKeyConsumer;
     private final IOWorkerStats ioWorkerStatistics;
     private final Runnable statsTask;
-    private final Map<IOSession, RingBufferStates> ioSessionRingBufferStates;
     @Getter(AccessLevel.PACKAGE)
     private final Thread ioWorkerThread;
     private final ExponentialMovingAverage loadEma;
@@ -113,7 +110,6 @@ class IOWorkerImpl implements IOWorker {
         this.loadEma = loadBalancerRequiresLoadComputation
                 ? ExponentialMovingAverage.fromTimeWindow(ioWorkersGroupSettings.getWorkersLoadEMATimeWindow(), ioWorkerStatistics.getStatsResolution()) : null;
         this.statsTask = this::runStats;
-        this.ioSessionRingBufferStates = new ConcurrentHashMap<>();
         this.pendingCommands = new ConcurrentLinkedQueue<>();
         this.ioThreadPinning = new IOThreadPinning(CLibraryApi::get);
         this.requestedCpu = new AtomicReference<>();
@@ -138,27 +134,6 @@ class IOWorkerImpl implements IOWorker {
             throw new IllegalStateException("Worker load calculation is not enabled");
         }
         return loadEma.getEma();
-    }
-
-    /**
-     * Both buffer-full callbacks are invoked from whichever thread is producing into the session ring buffers, not
-     * from this worker's thread, and they race with the {@code put}/{@code remove} the migration does: a session being
-     * handed over to another worker has no state here between the detach and the attach. Missing the notification is
-     * harmless, it only feeds a statistic, whereas dereferencing the missing entry throws inside the producer's
-     * blocking offer and kills the writing thread mid-send.
-     */
-    void onIOSessionTasksBufferFull(IOSession ioSession) {
-        RingBufferStates states = ioSessionRingBufferStates.get(ioSession);
-        if (states != null) {
-            states.getTasksBufferFull().set(true);
-        }
-    }
-
-    void onIOSessionWritesBufferFull(IOSession ioSession) {
-        RingBufferStates states = ioSessionRingBufferStates.get(ioSession);
-        if (states != null) {
-            states.getWritesBufferFull().set(true);
-        }
     }
 
     void toggleIoWorkerStats(boolean enable) {
@@ -452,7 +427,6 @@ class IOWorkerImpl implements IOWorker {
         // Flush cancelled key from this selector before the channel is re-registered elsewhere.
         selector.selectNow();
         registeredSessions.remove(session);
-        ioSessionRingBufferStates.remove(session);
         computeTrackReceiveTime();
         if (!command.otherWorker.submit(IOWorkerCommand.migration(CommandType.ATTACH, session, this, command.resultFuture))) {
             attach(session);
@@ -497,7 +471,6 @@ class IOWorkerImpl implements IOWorker {
             registeredSessions.add(session);
             session.onIOWorkerStatsEnabled(isCollectingStatistics());
         }
-        ioSessionRingBufferStates.put(session, new RingBufferStates());
         computeTrackReceiveTime();
         watchHandshake(session);
         if (!session.isStarted()) {
@@ -630,14 +603,11 @@ class IOWorkerImpl implements IOWorker {
                 reportedStatistics.onAcceptCPUTimeTaken(this, localAcceptCpuTime);
                 reportedStatistics.onConnectCPUTimeTaken(this, localConnectCpuTime);
                 reportedStatistics.onSelectedKeysCount(this, localSelectedKeysCounter);
-                RingBufferStates ioSessionRingBufferState = ioSessionRingBufferStates.get(s);
-                if (ioSessionRingBufferState != null) {
-                    if (ioSessionRingBufferState.getWritesBufferFull().getAndSet(false)) {
-                        reportedStatistics.onSessionWritesRingBufferFull(this, s);
-                    }
-                    if (ioSessionRingBufferState.getTasksBufferFull().getAndSet(false)) {
-                        reportedStatistics.onSessionTasksRingBufferFull(this, s);
-                    }
+                if (s.takeFoundFullByWrite()) {
+                    reportedStatistics.onSessionWritesRingBufferFull(this, s);
+                }
+                if (s.takeFoundFullByTask()) {
+                    reportedStatistics.onSessionTasksRingBufferFull(this, s);
                 }
                 if (isLoadMeasured()) {
                     totalCpuTimeTakenInNanos.getAndAdd(localAcceptCpuTime
@@ -885,7 +855,6 @@ class IOWorkerImpl implements IOWorker {
 
     void onSessionStopped(IOSession ioSession) {
         registeredSessions.remove(ioSession);
-        ioSessionRingBufferStates.remove(ioSession);
         computeTrackReceiveTime();
     }
 
@@ -902,12 +871,6 @@ class IOWorkerImpl implements IOWorker {
 
     private enum CommandType {
         REGISTER, CONNECT, DETACH, ATTACH, DISCONNECT, PAUSE_OR_RESUME, PIN
-    }
-
-    @Value
-    private static class RingBufferStates {
-        AtomicBoolean writesBufferFull = new AtomicBoolean();
-        AtomicBoolean tasksBufferFull = new AtomicBoolean();
     }
 
     @Builder
