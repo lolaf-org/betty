@@ -28,6 +28,8 @@ import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
 import org.lolaf.betty.api.stats.IOWorkerStats;
 import org.lolaf.ringos.Deadline;
 
+import java.net.InetSocketAddress;
+import java.nio.channels.SocketChannel;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -50,6 +52,7 @@ class IOWorkerStatsTest extends AbstractTest {
 
     private final AtomicInteger collections;
     private final AtomicLong readTime;
+    private final List<String> calls;
     private final List<IOWorker> fullWritesQueues;
     private final List<IOWorker> fullTasksQueues;
     private volatile boolean failing;
@@ -58,6 +61,7 @@ class IOWorkerStatsTest extends AbstractTest {
     IOWorkerStatsTest() {
         this.collections = new AtomicInteger();
         this.readTime = new AtomicLong();
+        this.calls = new CopyOnWriteArrayList<>();
         this.fullWritesQueues = new CopyOnWriteArrayList<>();
         this.fullTasksQueues = new CopyOnWriteArrayList<>();
         this.failing = false;
@@ -133,6 +137,43 @@ class IOWorkerStatsTest extends AbstractTest {
         await().until(() -> {
             clientIOsession.send(new byte[512]);
             return readTime.get() > 0;
+        });
+    }
+
+    @Test
+    void aCollectionReportsTheWorkerOnceAndEachOfItsSessions() throws Exception {
+        connectWith(MinRegisteredSessionLoadBalancer.getInstance(), true);
+        try (SocketChannel ignored = SocketChannel.open(new InetSocketAddress("localhost", port));
+             SocketChannel ignoredToo = SocketChannel.open(new InetSocketAddress("localhost", port))) {
+            await().until(() -> serverGroup.getIOWorkers().get(0).getRegisteredSessionsCount() == 3);
+
+            calls.clear();
+            int collectionsBefore = collections.get();
+            await().untilAtomic(collections, greaterThan(collectionsBefore + 3));
+        }
+
+        String collection = String.join(" ", calls).split("start ")[2];
+        assertThat(collection.trim().split(" ")).containsExactlyInAnyOrder("read", "read", "read", "accept", "connect", "keys", "end");
+        assertThat(collection.trim()).endsWith("end");
+    }
+
+    @Test
+    void aWorkerWithoutSessionsIsReportedToo() {
+        server = serverBuilderWith(MinRegisteredSessionLoadBalancer.getInstance(), true).newInstance();
+        server.start();
+
+        await().until(() -> calls.contains("accept") && calls.contains("keys") && calls.contains("end"));
+    }
+
+    @Test
+    void theLoadOfAWorkerWithoutSessionsCountsTheConnectionsItAccepts() {
+        server = serverBuilderWith(MinIOThreadLoadSessionLoadBalancer.getInstance(), false).toBuilder()
+                .remoteSessionsFilter((address, certificates) -> false).build().newInstance();
+        server.start();
+
+        await().until(() -> {
+            SocketChannel.open(new InetSocketAddress("localhost", port)).close();
+            return serverGroup.getIOWorkers().get(0).getLoad() > 0;
         });
     }
 
@@ -262,6 +303,7 @@ class IOWorkerStatsTest extends AbstractTest {
         @Override
         public void onStatsCollectionStart(IOWorker ioWorker, long statsTime) {
             collections.incrementAndGet();
+            calls.add("start");
             if (failing) {
                 throw new IllegalStateException("broken statistics");
             }
@@ -270,6 +312,27 @@ class IOWorkerStatsTest extends AbstractTest {
         @Override
         public void onReadCPUTimeTaken(IOWorker ioWorker, IOSession ioSession, long cpuTimeTakenInNanos) {
             readTime.addAndGet(cpuTimeTakenInNanos);
+            calls.add("read");
+        }
+
+        @Override
+        public void onAcceptCPUTimeTaken(IOWorker ioWorker, long cpuTimeTakenInNanos) {
+            calls.add("accept");
+        }
+
+        @Override
+        public void onConnectCPUTimeTaken(IOWorker ioWorker, long cpuTimeTakenInNanos) {
+            calls.add("connect");
+        }
+
+        @Override
+        public void onSelectedKeysCount(IOWorker ioWorker, int selectedKeysCount) {
+            calls.add("keys");
+        }
+
+        @Override
+        public void onStatsCollectionEnd(IOWorker ioWorker) {
+            calls.add("end");
         }
 
         @Override

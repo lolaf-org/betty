@@ -44,7 +44,6 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -484,42 +483,40 @@ class IOWorkerImpl implements IOWorker {
 
     private void runStats() {
         IOWorkerStats reportedStatistics = enabledStatistics ? ioWorkerStatistics : IOWorkerStats.VoidIOWorkerStats.getInstance();
+        long acceptCpuTime = acceptCpuTimeInNanos;
+        long connectCpuTime = connectCpuTimeInNanos;
+        int selectedKeys = selectedKeysCounter;
+        resetStatsCounters();
+        long statsTime = System.currentTimeMillis();
+        reportedStatistics.onStatsCollectionStart(this, statsTime - statsTime % 1000);
+        reportedStatistics.onAcceptCPUTimeTaken(this, acceptCpuTime);
+        reportedStatistics.onConnectCPUTimeTaken(this, connectCpuTime);
+        reportedStatistics.onSelectedKeysCount(this, selectedKeys);
+        long sessionsCpuTime = reportSessions(reportedStatistics);
+        reportedStatistics.onStatsCollectionEnd(this);
+        if (isLoadMeasured()) {
+            loadEma.update(TimeUnit.NANOSECONDS.toMicros(acceptCpuTime + connectCpuTime + sessionsCpuTime));
+        }
+    }
+
+    private long reportSessions(IOWorkerStats reportedStatistics) {
+        long totalCpuTime = 0;
         synchronized (registeredSessions) {
-            AtomicLong totalCpuTimeTakenInNanos = new AtomicLong();
-            registeredSessions.forEach(s -> {
-                long statsTime = System.currentTimeMillis();
-                statsTime -= statsTime % 1000;
-                long localAcceptCpuTime = acceptCpuTimeInNanos;
-                long localConnectCpuTime = connectCpuTimeInNanos;
-                int localSelectedKeysCounter = selectedKeysCounter;
-                resetStatsCounters();
-                reportedStatistics.onStatsCollectionStart(this, statsTime);
-                IOSessionImpl.CpuTimeStats transferTo = s.onIOWorkerStats(new IOSessionImpl.CpuTimeStats());
-                reportedStatistics.onReadCPUTimeTaken(this, s, transferTo.getReadCpuTimeInNanos());
-                reportedStatistics.onWriteCPUTimeTaken(this, s, transferTo.getWriteCpuTimeInNanos());
-                reportedStatistics.onTasksCPUTimeTaken(this, s, transferTo.getTasksCpuTimeInNanos());
-                reportedStatistics.onAcceptCPUTimeTaken(this, localAcceptCpuTime);
-                reportedStatistics.onConnectCPUTimeTaken(this, localConnectCpuTime);
-                reportedStatistics.onSelectedKeysCount(this, localSelectedKeysCounter);
-                if (s.getAndClearWritesQueueFull()) {
-                    reportedStatistics.onSessionWritesRingBufferFull(this, s);
+            for (IOSessionImpl session : registeredSessions) {
+                IOSessionImpl.CpuTimeStats cpuTimes = session.onIOWorkerStats(new IOSessionImpl.CpuTimeStats());
+                reportedStatistics.onReadCPUTimeTaken(this, session, cpuTimes.getReadCpuTimeInNanos());
+                reportedStatistics.onWriteCPUTimeTaken(this, session, cpuTimes.getWriteCpuTimeInNanos());
+                reportedStatistics.onTasksCPUTimeTaken(this, session, cpuTimes.getTasksCpuTimeInNanos());
+                if (session.getAndClearWritesQueueFull()) {
+                    reportedStatistics.onSessionWritesRingBufferFull(this, session);
                 }
-                if (s.getAndClearTasksQueueFull()) {
-                    reportedStatistics.onSessionTasksRingBufferFull(this, s);
+                if (session.getAndClearTasksQueueFull()) {
+                    reportedStatistics.onSessionTasksRingBufferFull(this, session);
                 }
-                if (isLoadMeasured()) {
-                    totalCpuTimeTakenInNanos.getAndAdd(localAcceptCpuTime
-                            + localConnectCpuTime
-                            + transferTo.getReadCpuTimeInNanos()
-                            + transferTo.getWriteCpuTimeInNanos()
-                            + transferTo.getTasksCpuTimeInNanos());
-                }
-                reportedStatistics.onStatsCollectionEnd(this);
-            });
-            if (isLoadMeasured()) {
-                loadEma.update(TimeUnit.NANOSECONDS.toMicros(totalCpuTimeTakenInNanos.get()));
+                totalCpuTime += cpuTimes.getReadCpuTimeInNanos() + cpuTimes.getWriteCpuTimeInNanos() + cpuTimes.getTasksCpuTimeInNanos();
             }
         }
+        return totalCpuTime;
     }
 
     private void onSelectionKey(SelectionKey key) {

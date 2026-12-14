@@ -47,6 +47,10 @@ matching `[x.y.z]:` link definition at the foot of the file.
   turned off. Turning `IOWorkerStats` off also stopped it from measuring anything.
 - **`MinIOThreadLoadSessionLoadBalancer` counted some writes twice**, when `onRead` sent more messages than the session's
   queue holds.
+- **`IOWorkerStats` started a collection for each session instead of one per period**, and gave the thread's accept time,
+  connect time and selected keys to one of them only. `onStatsCollectionStart` and `onStatsCollectionEnd` are now called once per
+  period, around the thread's figures then those of each session. A thread without sessions, such as an acceptor, is reported too.
+- **`MinIOThreadLoadSessionLoadBalancer` ignored the time a thread spent accepting or connecting** while it had no session.
 - **`IOWorkerStats` were collected only once**, unless the group used `MinIOThreadLoadSessionLoadBalancer`. They also had no
   read time for TLS sessions, and no time at all for a session whose `onConnected` turned them on.
 - **An exception thrown by your `IOWorkerStats` stopped them for good**, and the load measurement with them. It is now logged.

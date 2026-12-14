@@ -53,7 +53,7 @@ public interface IOWorkerStats {
     }
 
     /**
-     * Called when a stats collections is about to start for the given {@link #getStatsResolution()}
+     * Called once per {@link #getStatsResolution()}, before the figures of the worker then those of each of its sessions
      *
      * @param ioWorker  the IOWorker for which the stats are run
      * @param statsTime the current stats time
