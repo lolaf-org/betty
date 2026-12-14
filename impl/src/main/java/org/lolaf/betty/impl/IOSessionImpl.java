@@ -112,7 +112,6 @@ class IOSessionImpl implements IOSession {
     private final CompletionStage<Void> whenDisconnected;
     private volatile ConnectionState connectionState;
     private boolean insideWriteCycle;
-    private volatile Consumer<IOSession> sessionStoppedConsumer;
     private Thread ioWorkerThread;
     private RetryStrategy ioThreadSocketWriteRequestsRetryStrategy;
     private RetryStrategy ioThreadTaskRequestsRetryStrategy;
@@ -351,19 +350,12 @@ class IOSessionImpl implements IOSession {
         return remoteSessionsFilter.allow(socketAddress, null);
     }
 
-    private void nothingToDo() {
-        // well nothing to do
-    }
-
-    boolean start(Selector selector, Runnable wakeupAction, Consumer<IOSession> sessionStoppedConsumer,
-                  Consumer<IOSession> tasksRingBufferFullConsumer, Consumer<IOSession> writesRingBufferFullConsumer,
-                  Thread ioWorkerThread, IOWorker ioWorker) throws IOException {
+    boolean start(IOWorkerImpl ioWorker) throws IOException {
         started.set(true);
         if (!isConnectionAllowed()) {
             return false;
         }
-        prepareForIO(selector, wakeupAction, sessionStoppedConsumer, tasksRingBufferFullConsumer,
-                writesRingBufferFullConsumer, ioWorkerThread, ioWorker);
+        prepareForIO(ioWorker);
         notifyConnected();
         return true;
     }
@@ -372,16 +364,11 @@ class IOSessionImpl implements IOSession {
      * Everything {@link #start} does to make the session able to do I/O, short of declaring it usable: the selection
      * key exists once this returns, so the session is receiving readiness events.
      */
-    void prepareForIO(Selector selector, Runnable wakeupAction, Consumer<IOSession> sessionStoppedConsumer,
-                      Consumer<IOSession> tasksRingBufferFullConsumer, Consumer<IOSession> writesRingBufferFullConsumer,
-                      Thread ioWorkerThread, IOWorker ioWorker) throws IOException {
-        this.sessionStoppedConsumer = sessionStoppedConsumer;
-        this.ioThreadTaskRequestsRetryStrategy = getRetryStrategy(tasksRingBufferFullConsumer);
-        this.ioThreadSocketWriteRequestsRetryStrategy = getRetryStrategy(writesRingBufferFullConsumer);
+    void prepareForIO(IOWorkerImpl ioWorker) throws IOException {
         if (!sharedIOBufferPool) {
             ioBufferPool.start(this);
         }
-        attachToIOWorker(selector, wakeupAction, sessionStoppedConsumer, tasksRingBufferFullConsumer, writesRingBufferFullConsumer, ioWorkerThread, ioWorker);
+        attachToIOWorker(ioWorker);
     }
 
     void notifyConnected() {
@@ -400,16 +387,13 @@ class IOSessionImpl implements IOSession {
         }
     }
 
-    void attachToIOWorker(Selector selector, Runnable wakeupAction, Consumer<IOSession> sessionStoppedConsumer,
-                          Consumer<IOSession> tasksRingBufferFullConsumer, Consumer<IOSession> writesRingBufferFullConsumer,
-                          Thread ioWorkerThread, IOWorker ioWorker) throws IOException {
-        this.ownerWorker = (IOWorkerImpl) ioWorker;
-        this.sessionStoppedConsumer = sessionStoppedConsumer;
-        this.ioThreadTaskRequestsRetryStrategy = getRetryStrategy(tasksRingBufferFullConsumer);
-        this.ioThreadSocketWriteRequestsRetryStrategy = getRetryStrategy(writesRingBufferFullConsumer);
-        this.ioWorkerThread = ioWorkerThread;
-        this.wakeupSelectorIfNeeded = wakeupAction != null ? wakeupAction : this::nothingToDo;
-        this.selectionKey = socket.register(selector, 0, this);
+    void attachToIOWorker(IOWorkerImpl ioWorker) throws IOException {
+        this.ownerWorker = ioWorker;
+        this.ioThreadTaskRequestsRetryStrategy = getRetryStrategy(ioWorker::onIOSessionTasksBufferFull);
+        this.ioThreadSocketWriteRequestsRetryStrategy = getRetryStrategy(ioWorker::onIOSessionWritesBufferFull);
+        this.ioWorkerThread = ioWorker.getIoWorkerThread();
+        this.wakeupSelectorIfNeeded = ioWorker.getSelectorWakeupIfNeeded();
+        this.selectionKey = socket.register(ioWorker.getSelector(), 0, this);
         applyPauseRequest();
     }
 
@@ -499,8 +483,9 @@ class IOSessionImpl implements IOSession {
                 // unfortunately we have to wait for OS to flush last message IO even if queue is empty
             }
             disconnectOnIOThread(flushOutgoingMessagesDeadline);
-            if (sessionStoppedConsumer != null) {
-                sessionStoppedConsumer.accept(this);
+            // volatile and written after the worker: reading it first shows the one a migration has just set
+            if (selectionKey != null) {
+                ownerWorker.onSessionStopped(this);
             }
             tags.clear();
             generateTagsArray();

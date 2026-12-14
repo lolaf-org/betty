@@ -15,6 +15,7 @@
  */
 package org.lolaf.betty.impl;
 
+import lombok.AccessLevel;
 import lombok.Builder;
 import lombok.Getter;
 import lombok.Value;
@@ -68,6 +69,7 @@ class IOWorkerImpl implements IOWorker {
     private final IOWorkerStats ioWorkerStatistics;
     private final Runnable statsTask;
     private final Map<IOSession, RingBufferStates> ioSessionRingBufferStates;
+    @Getter(AccessLevel.PACKAGE)
     private final Thread ioWorkerThread;
     private final ExponentialMovingAverage loadEma;
     // unbounded: two IO threads, each waiting for room in the queue of the other, would never wake up
@@ -88,6 +90,7 @@ class IOWorkerImpl implements IOWorker {
     private volatile boolean enabledStatistics;
     private volatile boolean hasPendingCommands;
     private boolean commandsClosed;
+    @Getter(AccessLevel.PACKAGE)
     private Runnable selectorWakeupIfNeeded;
 
     IOWorkerImpl(String name, IOWorkersGroupSettings ioWorkersGroupSettings, IOWorkersGroupSettings.IOThreadGroup threadGroup) {
@@ -114,6 +117,7 @@ class IOWorkerImpl implements IOWorker {
         this.pendingCommands = new ConcurrentLinkedQueue<>();
         this.ioThreadPinning = new IOThreadPinning(CLibraryApi::get);
         this.requestedCpu = new AtomicReference<>();
+        this.selectorWakeupIfNeeded = IOWorkerImpl::noWakeup;
         ioWorkerThread = threadGroup.getThreadFactory().newThread(this::runLoop);
         ioWorkerThread.setName(this.name);
         ioWorkerThread.setDaemon(true);
@@ -122,6 +126,10 @@ class IOWorkerImpl implements IOWorker {
 
     static boolean isIOWorkerThread() {
         return IO_WORKER_THREAD.get();
+    }
+
+    private static void noWakeup() {
+        // the strategy never waits long enough to need one
     }
 
     @Override
@@ -139,14 +147,14 @@ class IOWorkerImpl implements IOWorker {
      * harmless, it only feeds a statistic, whereas dereferencing the missing entry throws inside the producer's
      * blocking offer and kills the writing thread mid-send.
      */
-    private void onIOSessionTasksBufferFull(IOSession ioSession) {
+    void onIOSessionTasksBufferFull(IOSession ioSession) {
         RingBufferStates states = ioSessionRingBufferStates.get(ioSession);
         if (states != null) {
             states.getTasksBufferFull().set(true);
         }
     }
 
-    private void onIOSessionWritesBufferFull(IOSession ioSession) {
+    void onIOSessionWritesBufferFull(IOSession ioSession) {
         RingBufferStates states = ioSessionRingBufferStates.get(ioSession);
         if (states != null) {
             states.getWritesBufferFull().set(true);
@@ -201,7 +209,7 @@ class IOWorkerImpl implements IOWorker {
                 optimizedSelector = selector;
             }
             FileDescriptorBoxingCheck.check(selector);
-            this.selectorWakeupIfNeeded = selectStrategy.wakeupAction(selector);
+            this.selectorWakeupIfNeeded = Objects.requireNonNullElse(selectStrategy.wakeupAction(selector), IOWorkerImpl::noWakeup);
         } catch (IOException ex) {
             throw new StartStopException(ex);
         }
@@ -237,10 +245,8 @@ class IOWorkerImpl implements IOWorker {
         if (isCollectingStatistics()) {
             IOStatsScheduler.getInstance().unregister(statsTask);
         }
-        if (selectorWakeupIfNeeded != null) {
-            // a strategy that parks in select() would otherwise only notice the stop on the next readiness event
-            selectorWakeupIfNeeded.run();
-        }
+        // a strategy that parks in select() would otherwise only notice the stop on the next readiness event
+        selectorWakeupIfNeeded.run();
         awaitIOWorkerThreadDeath();
         registeredSessions.clear();
         try {
@@ -343,9 +349,7 @@ class IOWorkerImpl implements IOWorker {
 
     private void signalPendingCommands() {
         hasPendingCommands = true;
-        if (selectorWakeupIfNeeded != null) {
-            selectorWakeupIfNeeded.run();
-        }
+        selectorWakeupIfNeeded.run();
     }
 
     private IllegalStateException stoppedException() {
@@ -481,8 +485,7 @@ class IOWorkerImpl implements IOWorker {
     }
 
     private void attach(IOSessionImpl session) throws IOException {
-        session.attachToIOWorker(selector, selectorWakeupIfNeeded, this::onSessionStopped, this::onIOSessionTasksBufferFull,
-                this::onIOSessionWritesBufferFull, this.ioWorkerThread, this);
+        session.attachToIOWorker(this);
         addRegisteredSession(session);
         log.info("IOSession {} has been attached to IOWorker {}", session.getId(), this.getName());
         session.onAttached();
@@ -839,8 +842,7 @@ class IOWorkerImpl implements IOWorker {
             ((SecureIOSession) ioSession).handOffAfterHandshake(handOffTarget);
         }
         try {
-            if (ioSession.start(selector, selectorWakeupIfNeeded, this::onSessionStopped, this::onIOSessionTasksBufferFull,
-                    this::onIOSessionWritesBufferFull, ioWorkerThread, this)) {
+            if (ioSession.start(this)) {
                 if (!ioSession.isStarted()) {
                     // stopped from inside start, by a failed TLS handshake or a stop() in onConnected: already cleaned up
                     return;
@@ -881,7 +883,7 @@ class IOWorkerImpl implements IOWorker {
                 : new SecureIOSession(clientSession, socket, baseBuilder, ioSettingsForSession, remoteSessionsFilter, sharedIOBufferPool);
     }
 
-    private void onSessionStopped(IOSession ioSession) {
+    void onSessionStopped(IOSession ioSession) {
         registeredSessions.remove(ioSession);
         ioSessionRingBufferStates.remove(ioSession);
         computeTrackReceiveTime();

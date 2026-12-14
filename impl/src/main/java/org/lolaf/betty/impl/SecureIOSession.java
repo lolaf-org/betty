@@ -21,8 +21,6 @@ import org.lolaf.betty.api.ClientBuilder;
 import org.lolaf.betty.api.RemoteSessionsFilter;
 import org.lolaf.betty.api.ServerBuilder;
 import org.lolaf.betty.api.io.IOBufferPool;
-import org.lolaf.betty.api.io.IOSession;
-import org.lolaf.betty.api.io.IOWorker;
 import org.lolaf.betty.api.settings.IOSettings;
 import org.lolaf.betty.api.settings.SSLSettings;
 import org.lolaf.betty.api.settings.ServerSSLSettings;
@@ -33,11 +31,9 @@ import javax.net.ssl.*;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SelectionKey;
-import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
 import java.security.cert.Certificate;
 import java.time.Duration;
-import java.util.function.Consumer;
 
 @Slf4j
 class SecureIOSession extends IOSessionImpl {
@@ -135,8 +131,7 @@ class SecureIOSession extends IOSessionImpl {
      * reachable by {@code stop} - and by the handshake deadline.
      */
     @Override
-    boolean start(Selector selector, Runnable wakeupAction, Consumer<IOSession> sessionStoppedConsumer, Consumer<IOSession> tasksRingBufferFullConsumer,
-                  Consumer<IOSession> writesRingBufferFullConsumer, Thread ioWorkerThread, IOWorker ioWorker) throws IOException {
+    boolean start(IOWorkerImpl ioWorker) throws IOException {
         if (engineSetupFailure != null) {
             // the engine may lack a check the application asked for
             throw engineSetupFailure;
@@ -145,8 +140,7 @@ class SecureIOSession extends IOSessionImpl {
         // before anything can fail: stop() does nothing to a session that was never marked started, and from here on
         // there is a socket registered with a selector that has to be closed however the handshake turns out
         getStarted().set(true);
-        prepareForIO(selector, wakeupAction, sessionStoppedConsumer, tasksRingBufferFullConsumer,
-                writesRingBufferFullConsumer, ioWorkerThread, ioWorker);
+        prepareForIO(ioWorker);
         handshake = new SSLHandshake(getSocket(), sslEngine);
         handshakeDeadlineInNanos = handshakeTimeout.isZero() ? 0L : System.nanoTime() + handshakeTimeout.toNanos();
         handshake.begin();
