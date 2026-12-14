@@ -27,6 +27,7 @@ import java.net.StandardSocketOptions;
 import java.nio.ByteBuffer;
 import java.nio.channels.AsynchronousSocketChannel;
 import java.nio.channels.CompletionHandler;
+import java.util.concurrent.ExecutionException;
 
 @Slf4j
 @State(Scope.Benchmark)
@@ -43,7 +44,11 @@ public class AsynchronousSocketChannelClient extends AbstractClientBenchmark {
     public void setupClient(ClientSettings clientSettings) throws IOException {
         channel = AsynchronousSocketChannel.open();
         channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
-        channel.connect(BenchmarkServer.CONNECT_ADDRESS);
+        try {
+            channel.connect(BenchmarkServer.CONNECT_ADDRESS).get();
+        } catch (InterruptedException | ExecutionException e) {
+            throw new IOException("Cannot connect to the benchmark server", e);
+        }
         setupAsyncClientLogic();
     }
 

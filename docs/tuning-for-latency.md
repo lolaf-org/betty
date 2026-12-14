@@ -21,7 +21,7 @@ your own traffic, on the machine that will run it.
 | `--add-opens java.base/sun.nio.ch` | Needed by `BusyPollSelectStrategy` only |
 | `--enable-native-access` | Avoids a warning on recent JDKs when betty calls the C library, for busy polling and thread pinning. JDK 16 and older refuse to start with it |
 
-Betty logs a warning when the first three are missing and useful.
+Betty says so in its log when one of the first three is missing and useful.
 
 ## 2. The select strategy
 

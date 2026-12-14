@@ -46,6 +46,7 @@ public class MinaClient extends AbstractClientBenchmark {
     @Override
     public void setupClient(ClientSettings clientSettings) throws IOException {
         connector = new NioSocketConnector();
+        connector.getSessionConfig().setTcpNoDelay(true);
         connector.getSessionConfig().setReceiveBufferSize(READ_BUFFER_SIZE);
         connector.getSessionConfig().setSendBufferSize(IO_WRITE_BUFFER_SIZE);
         cachedBufferAllocator = new CachedBufferAllocator(IO_WRITE_BUFFER_POOL_SIZE, IO_WRITE_BUFFER_SIZE);

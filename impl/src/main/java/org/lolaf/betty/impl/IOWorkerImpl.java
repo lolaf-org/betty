@@ -15,6 +15,7 @@
  */
 package org.lolaf.betty.impl;
 
+import lombok.Builder;
 import lombok.Getter;
 import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
@@ -31,10 +32,6 @@ import org.lolaf.betty.api.settings.SSLSettings;
 import org.lolaf.betty.api.ss.SelectStrategy;
 import org.lolaf.betty.api.stats.IOWorkerStats;
 import org.lolaf.ringos.clib.CLibraryApi;
-import org.lolaf.ringos.idling.BackoffIdleStrategy;
-import org.lolaf.ringos.idling.RetryStrategy;
-import org.lolaf.ringos.rb.RingBuffer;
-import org.lolaf.ringos.rb.RingBufferFactory;
 
 import javax.net.ssl.SSLHandshakeException;
 import java.io.EOFException;
@@ -44,31 +41,21 @@ import java.nio.channels.*;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 @Slf4j
 class IOWorkerImpl implements IOWorker {
 
     private static final long RECEIVE_TIME_NOT_TAKEN = 0L;
-    // a power of two, as the ring buffer requires; offering to a full queue blocks, so it bounds a burst of commands
-    private static final int PENDING_COMMANDS_CAPACITY = Integer.getInteger("IOWorker.pending.commands.capacity", 16);
+    private static final int COMMANDS_PER_CYCLE = Integer.getInteger("IOWorker.commands.per.cycle", 16);
     private static final ThreadLocal<Boolean> IO_WORKER_THREAD = ThreadLocal.withInitial(() -> Boolean.FALSE);
-    // the IO thread is the queue's only consumer: waiting for room on its own queue would wait for itself
-    private static final RetryStrategy NO_RETRY = new RetryStrategy() {
-        @Override
-        public void reset() {
-        }
-
-        @Override
-        public boolean awaitRetry() {
-            return false;
-        }
-    };
     private final AtomicBoolean running;
     @Getter
     private final String name;
@@ -83,11 +70,10 @@ class IOWorkerImpl implements IOWorker {
     private final Map<IOSession, RingBufferStates> ioSessionRingBufferStates;
     private final Thread ioWorkerThread;
     private final ExponentialMovingAverage loadEma;
-    private final RingBuffer<IOWorkerCommand> pendingCommands;
+    // unbounded: two IO threads, each waiting for room in the queue of the other, would never wake up
+    private final Queue<IOWorkerCommand> pendingCommands;
     // a burst of commands, such as a flood of new connections, still leaves the registered sessions their IO
     private final int commandsPerCycle;
-    // only ever used under the pendingCommands lock, so by one thread at a time
-    private final RetryStrategy commandsRetryStrategy;
     private final IOThreadPinning ioThreadPinning;
     private final AtomicReference<Integer> requestedCpu;
     @Getter
@@ -101,11 +87,11 @@ class IOWorkerImpl implements IOWorker {
     private int pendingHandshakesCount;
     private volatile boolean enabledStatistics;
     private volatile boolean hasPendingCommands;
-    private volatile boolean commandsClosed;
+    private boolean commandsClosed;
     private Runnable selectorWakeupIfNeeded;
 
     IOWorkerImpl(String name, IOWorkersGroupSettings ioWorkersGroupSettings, IOWorkersGroupSettings.IOThreadGroup threadGroup) {
-        this(name, ioWorkersGroupSettings, threadGroup, PENDING_COMMANDS_CAPACITY);
+        this(name, ioWorkersGroupSettings, threadGroup, COMMANDS_PER_CYCLE);
     }
 
     IOWorkerImpl(String name, IOWorkersGroupSettings ioWorkersGroupSettings, IOWorkersGroupSettings.IOThreadGroup threadGroup,
@@ -118,15 +104,14 @@ class IOWorkerImpl implements IOWorker {
         this.selectStrategy = threadGroup.getSelectStrategy().forIOThread();
         this.ioWorkersGroupSettings = ioWorkersGroupSettings;
         this.selectKeyConsumer = this::onSelectionKey;
-        this.ioWorkerStatistics = ioWorkersGroupSettings.getIoWorkerStatisticsProvider().get(this);
+        this.ioWorkerStatistics = new FailSafeIOWorkerStats(ioWorkersGroupSettings.getIoWorkerStatisticsProvider().get(this));
         boolean loadBalancerRequiresLoadComputation = ioWorkersGroupSettings.getIoWorkerLoadBalancer().requiresIOWorkersLoadComputation();
         this.enabledStatistics = ioWorkerStatistics.enabledByDefault();
         this.loadEma = loadBalancerRequiresLoadComputation
                 ? ExponentialMovingAverage.fromTimeWindow(ioWorkersGroupSettings.getWorkersLoadEMATimeWindow(), ioWorkerStatistics.getStatsResolution()) : null;
         this.statsTask = this::runStats;
         this.ioSessionRingBufferStates = new ConcurrentHashMap<>();
-        this.pendingCommands = RingBufferFactory.build(RingBufferFactory.AccessType.SINGLE_CONSUMER_MULTI_PRODUCER, PENDING_COMMANDS_CAPACITY, IOWorkerCommand::new);
-        this.commandsRetryStrategy = RetryStrategy.idlingWhile(new BackoffIdleStrategy(), () -> !commandsClosed);
+        this.pendingCommands = new ConcurrentLinkedQueue<>();
         this.ioThreadPinning = new IOThreadPinning(CLibraryApi::get);
         this.requestedCpu = new AtomicReference<>();
         ioWorkerThread = threadGroup.getThreadFactory().newThread(this::runLoop);
@@ -300,18 +285,18 @@ class IOWorkerImpl implements IOWorker {
             return CompletableFuture.failedFuture(new IllegalStateException("Session " + session + " is not registered"));
         }
         CompletableFuture<Void> future = new CompletableFuture<>();
-        if (!submitMigration(CommandType.DETACH, (IOSessionImpl) session, (IOWorkerImpl) target, future)) {
-            future.completeExceptionally(commandsClosed ? stoppedException()
-                    : new IllegalStateException("IO worker " + name + " has too many pending commands to migrate from its own IO thread"));
+        if (!submit(IOWorkerCommand.migration(CommandType.DETACH, (IOSessionImpl) session, (IOWorkerImpl) target, future))) {
+            future.completeExceptionally(stoppedException());
         }
         return future;
     }
 
-    private boolean submitMigration(CommandType type, IOSessionImpl session, IOWorkerImpl otherWorker, CompletableFuture<Void> future) {
+    private boolean submit(IOWorkerCommand command) {
         synchronized (pendingCommands) {
-            if (commandsClosed || !pendingCommands.offerRetrying(IOWorkerCommand::translateMigration, type, otherWorker, session, future, commandsRetryStrategy())) {
+            if (commandsClosed) {
                 return false;
             }
+            pendingCommands.add(command);
         }
         signalPendingCommands();
         return true;
@@ -322,17 +307,21 @@ class IOWorkerImpl implements IOWorker {
      * its writes waits for the socket to take them, which a peer that stopped reading never lets happen.
      *
      * @param disconnection counted down once the session is disconnected
-     * @return false when the command queue refused it, the worker stopping or its queue full
+     * @return false when the worker is stopping
      */
     boolean submitDisconnection(IOSessionImpl session, CountDownLatch disconnection) {
-        synchronized (pendingCommands) {
-            if (commandsClosed || !pendingCommands.offerRetrying(IOWorkerCommand::translateDisconnection, session, disconnection,
-                    commandsRetryStrategy())) {
-                return false;
-            }
-        }
-        signalPendingCommands();
-        return true;
+        return submit(IOWorkerCommand.disconnection(session, disconnection));
+    }
+
+    /**
+     * Has the IO thread apply the session's last {@code pause} or {@code resume}, unless the session has left this worker:
+     * the one that takes it applies it.
+     *
+     * @param applied counted down once there is nothing left to wait for
+     * @return false when the worker is stopping
+     */
+    boolean submitPauseRequest(IOSessionImpl session, CountDownLatch applied) {
+        return submit(IOWorkerCommand.pauseRequest(session, applied));
     }
 
     /**
@@ -347,43 +336,9 @@ class IOWorkerImpl implements IOWorker {
         }
         // before submitting: the IO thread corrects it when the CPU is refused
         requestedCpu.set(cpu);
-        if (!submitPinning(cpu)) {
+        if (!submit(IOWorkerCommand.pinning(cpu))) {
             requestedCpu.set(previousCpu);
         }
-    }
-
-    private boolean submitPinning(Integer cpu) {
-        synchronized (pendingCommands) {
-            if (commandsClosed || !pendingCommands.offerRetrying(IOWorkerCommand::translatePinning, cpu, commandsRetryStrategy())) {
-                return false;
-            }
-        }
-        signalPendingCommands();
-        return true;
-    }
-
-    private boolean submitRegistration(boolean clientSession, SocketChannel socket, BaseBuilder baseBuilder) {
-        synchronized (pendingCommands) {
-            if (commandsClosed || !pendingCommands.offerRetrying(IOWorkerCommand::translateRegistration, clientSession, socket, baseBuilder, commandsRetryStrategy())) {
-                return false;
-            }
-        }
-        signalPendingCommands();
-        return true;
-    }
-
-    private boolean submitConnection(SocketChannel socket, InetSocketAddress address, ClientBuilder clientBuilder) {
-        synchronized (pendingCommands) {
-            if (commandsClosed || !pendingCommands.offerRetrying(IOWorkerCommand::translateConnection, socket, address, clientBuilder, commandsRetryStrategy())) {
-                return false;
-            }
-        }
-        signalPendingCommands();
-        return true;
-    }
-
-    private RetryStrategy commandsRetryStrategy() {
-        return Thread.currentThread() == ioWorkerThread ? NO_RETRY : commandsRetryStrategy;
     }
 
     private void signalPendingCommands() {
@@ -415,6 +370,9 @@ class IOWorkerImpl implements IOWorker {
                 case DISCONNECT:
                     handleDisconnect(cmd);
                     break;
+                case PAUSE_OR_RESUME:
+                    handlePauseRequest(cmd);
+                    break;
                 case PIN:
                     requestedCpu.compareAndSet(cmd.cpu, ioThreadPinning.pinTo(cmd.cpu));
                     break;
@@ -430,42 +388,47 @@ class IOWorkerImpl implements IOWorker {
             } else {
                 log.error("Failed to run {} on {}", cmd.type, name, t);
             }
-        } finally {
-            cmd.clean();
         }
     }
 
     private void onIOWorkerCommandAfterStop(IOWorkerCommand cmd) {
+        switch (cmd.type) {
+            case REGISTER:
+            case CONNECT:
+                closeQuietly(cmd.socket);
+                break;
+            case DETACH:
+                // the session is still on this worker: stopSessions closes it next
+                cmd.resultFuture.completeExceptionally(stoppedException());
+                break;
+            case ATTACH:
+                cmd.resultFuture.completeExceptionally(stoppedException());
+                returnToOrigin(cmd.session, cmd.otherWorker);
+                break;
+            case DISCONNECT:
+                disconnectAfterStop(cmd);
+                break;
+            case PAUSE_OR_RESUME:
+                cmd.done.countDown();
+                break;
+            case PIN:
+                break;
+            default:
+                throw new IllegalStateException("Unhandled command " + cmd.type);
+        }
+    }
+
+    private void disconnectAfterStop(IOWorkerCommand command) {
         try {
-            switch (cmd.type) {
-                case REGISTER:
-                case CONNECT:
-                    closeQuietly(cmd.socket);
-                    break;
-                case DETACH:
-                    // the session is still registered here: stopRegisteredSessions closes it next
-                    cmd.resultFuture.completeExceptionally(stoppedException());
-                    break;
-                case ATTACH:
-                    cmd.resultFuture.completeExceptionally(stoppedException());
-                    returnToOrigin(cmd.session, cmd.otherWorker);
-                    break;
-                case DISCONNECT:
-                    // the session is still registered here: stopRegisteredSessions closes it next
-                    cmd.disconnection.countDown();
-                    break;
-                case PIN:
-                    break;
-                default:
-                    throw new IllegalStateException("Unhandled command " + cmd.type);
-            }
-        } finally {
-            cmd.clean();
+            handleDisconnect(command);
+        } catch (RuntimeException ex) {
+            log.error("Failed to disconnect IOSession {} on IO worker {} exit", command.session.getId(), name, ex);
+            command.done.countDown();
         }
     }
 
     private void returnToOrigin(IOSessionImpl session, IOWorkerImpl origin) {
-        if (!origin.submitMigration(CommandType.ATTACH, session, this, new CompletableFuture<>())) {
+        if (!origin.submit(IOWorkerCommand.migration(CommandType.ATTACH, session, this, new CompletableFuture<>()))) {
             log.error("IOSession {} lost both its IO workers during a migration, closing it", session.getId());
             session.closeNeverConnected();
         }
@@ -487,7 +450,7 @@ class IOWorkerImpl implements IOWorker {
         registeredSessions.remove(session);
         ioSessionRingBufferStates.remove(session);
         computeTrackReceiveTime();
-        if (!command.otherWorker.submitMigration(CommandType.ATTACH, session, this, command.resultFuture)) {
+        if (!command.otherWorker.submit(IOWorkerCommand.migration(CommandType.ATTACH, session, this, command.resultFuture))) {
             attach(session);
             command.resultFuture.completeExceptionally(command.otherWorker.stoppedException());
         }
@@ -495,10 +458,20 @@ class IOWorkerImpl implements IOWorker {
 
     private void handleDisconnect(IOWorkerCommand command) {
         if (registeredSessions.contains(command.session)) {
-            command.session.flushThenDisconnect(command.disconnection);
+            command.session.flushThenDisconnect(command.done);
         } else {
             // migrating: only the session's own queue follows it to its next worker
-            command.session.queueDisconnection(command.disconnection);
+            command.session.queueDisconnection(command.done);
+        }
+    }
+
+    private void handlePauseRequest(IOWorkerCommand command) {
+        try {
+            if (command.session.isOnSelector(selector)) {
+                command.session.applyPauseRequest();
+            }
+        } finally {
+            command.done.countDown();
         }
     }
 
@@ -508,23 +481,35 @@ class IOWorkerImpl implements IOWorker {
     }
 
     private void attach(IOSessionImpl session) throws IOException {
-        session.attachToIOWorker(selector, selectStrategy, this::onSessionStopped, this::onIOSessionTasksBufferFull,
+        session.attachToIOWorker(selector, selectorWakeupIfNeeded, this::onSessionStopped, this::onIOSessionTasksBufferFull,
                 this::onIOSessionWritesBufferFull, this.ioWorkerThread, this);
-        registeredSessions.add(session);
-        session.onIOWorkerStatsEnabled(isCollectingStatistics());
-        ioSessionRingBufferStates.put(session, new RingBufferStates());
-        computeTrackReceiveTime();
-        watchHandshake(session);
+        addRegisteredSession(session);
         log.info("IOSession {} has been attached to IOWorker {}", session.getId(), this.getName());
         session.onAttached();
     }
 
+    private void addRegisteredSession(IOSessionImpl session) {
+        synchronized (registeredSessions) {
+            // together, or statistics toggled in between would miss the session
+            registeredSessions.add(session);
+            session.onIOWorkerStatsEnabled(isCollectingStatistics());
+        }
+        ioSessionRingBufferStates.put(session, new RingBufferStates());
+        computeTrackReceiveTime();
+        watchHandshake(session);
+        if (!session.isStarted()) {
+            // its stop may have told the worker it came from, or this one before it was added
+            onSessionStopped(session);
+        }
+    }
+
     /**
-     * Moves a session whose handshake just completed here to the worker it was accepted for. Never waits: called on
-     * this worker's IO thread, so a full command queue refuses and the session stays here.
+     * Moves a session whose handshake just completed here to the worker it was accepted for.
+     *
+     * @return false when this worker is stopping: the session stays here
      */
     boolean handOff(IOSessionImpl session, IOWorkerImpl target) {
-        return submitMigration(CommandType.DETACH, session, target, new CompletableFuture<>());
+        return submit(IOWorkerCommand.migration(CommandType.DETACH, session, target, new CompletableFuture<>()));
     }
 
     private void runLoop() {
@@ -535,19 +520,18 @@ class IOWorkerImpl implements IOWorker {
             // also on an Error: a session's disconnection only ever runs on its IO thread, so this is its last chance
             closeCommands();
             // outside the lock: returning a session to its origin takes that worker's lock
-            while (pendingCommands.poll(this::onIOWorkerCommandAfterStop)) {
-                // drain
+            for (IOWorkerCommand command = pendingCommands.poll(); command != null; command = pendingCommands.poll()) {
+                onIOWorkerCommandAfterStop(command);
             }
             closePendingConnections();
-            stopRegisteredSessions();
+            stopSessions();
         }
     }
 
     private void closeCommands() {
-        // set before taking the lock: a producer retrying on a full queue holds it until it sees the flag
-        commandsClosed = true;
+        // under the lock: a producer that read the flag before it was set has its command in the queue for the drain
         synchronized (pendingCommands) {
-            // waits out a producer that read the flag before it was set, so its command is in the queue for the drain
+            commandsClosed = true;
         }
     }
 
@@ -560,14 +544,18 @@ class IOWorkerImpl implements IOWorker {
         }
     }
 
-    private void stopRegisteredSessions() {
-        List<IOSessionImpl> sessions;
-        synchronized (registeredSessions) {
-            sessions = List.copyOf(registeredSessions);
-        }
+    private void stopSessions() {
+        // not registeredSessions: a session whose stop has begun may have left it, still waiting for its disconnection
+        List<IOSessionImpl> sessions = selector.keys().stream()
+                .map(SelectionKey::attachment)
+                .filter(IOSessionImpl.class::isInstance)
+                .map(IOSessionImpl.class::cast)
+                .collect(Collectors.toList());
         for (IOSessionImpl session : sessions) {
             try {
                 session.stop(org.lolaf.ringos.Deadline.immediate());
+                // a stop already begun by another thread makes this one a no-op, and cannot reach this worker any more
+                session.disconnectUnlessAlreadyDone();
             } catch (RuntimeException ex) {
                 log.error("Failed to stop IOSession {} on IO worker {} exit", session.getId(), name, ex);
             }
@@ -610,9 +598,11 @@ class IOWorkerImpl implements IOWorker {
 
     private void runPendingCommands() {
         for (int i = 0; i < commandsPerCycle; i++) {
-            if (!pendingCommands.poll(this::onIOWorkerCommand)) {
+            IOWorkerCommand command = pendingCommands.poll();
+            if (command == null) {
                 return;
             }
+            onIOWorkerCommand(command);
         }
         // the rest waits for the next cycle, which must not park on it
         signalPendingCommands();
@@ -781,7 +771,7 @@ class IOWorkerImpl implements IOWorker {
             connectInternal(socket, address, clientBuilder);
             return;
         }
-        if (!running.get() || !submitConnection(socket, address, clientBuilder)) {
+        if (!running.get() || !submit(IOWorkerCommand.connection(socket, address, clientBuilder))) {
             throw new IOException("IO worker " + name + " is not running");
         }
     }
@@ -792,7 +782,7 @@ class IOWorkerImpl implements IOWorker {
             registerInternal(clientSession, socket, baseBuilder);
             return;
         }
-        if (!running.get() || !submitRegistration(clientSession, socket, baseBuilder)) {
+        if (!running.get() || !submit(IOWorkerCommand.registration(clientSession, socket, baseBuilder))) {
             throw new IOException("IO worker " + name + " is not running");
         }
     }
@@ -848,20 +838,14 @@ class IOWorkerImpl implements IOWorker {
         if (handOffTarget != null) {
             ((SecureIOSession) ioSession).handOffAfterHandshake(handOffTarget);
         }
-        if (isCollectingStatistics()) {
-            ioSession.onIOWorkerStatsEnabled(true);
-        }
         try {
-            if (ioSession.start(selector, selectStrategy, this::onSessionStopped, this::onIOSessionTasksBufferFull,
+            if (ioSession.start(selector, selectorWakeupIfNeeded, this::onSessionStopped, this::onIOSessionTasksBufferFull,
                     this::onIOSessionWritesBufferFull, ioWorkerThread, this)) {
                 if (!ioSession.isStarted()) {
                     // stopped from inside start, by a failed TLS handshake or a stop() in onConnected: already cleaned up
                     return;
                 }
-                registeredSessions.add(ioSession);
-                ioSessionRingBufferStates.put(ioSession, new RingBufferStates());
-                computeTrackReceiveTime();
-                watchHandshake(ioSession);
+                addRegisteredSession(ioSession);
             } else {
                 ioSession.getIoEventsListener().onSessionRejected(ioSession);
                 ioSession.closeNeverConnected();
@@ -915,7 +899,7 @@ class IOWorkerImpl implements IOWorker {
     }
 
     private enum CommandType {
-        REGISTER, CONNECT, DETACH, ATTACH, DISCONNECT, PIN
+        REGISTER, CONNECT, DETACH, ATTACH, DISCONNECT, PAUSE_OR_RESUME, PIN
     }
 
     @Value
@@ -924,61 +908,42 @@ class IOWorkerImpl implements IOWorker {
         AtomicBoolean tasksBufferFull = new AtomicBoolean();
     }
 
+    @Builder
     private static final class IOWorkerCommand {
-        private CommandType type;
+        private final CommandType type;
         // the target of a DETACH, the origin of an ATTACH
-        private IOWorkerImpl otherWorker;
-        private IOSessionImpl session;
-        private CompletableFuture<Void> resultFuture;
-        private CountDownLatch disconnection;
-        private boolean clientSession;
-        private SocketChannel socket;
-        private InetSocketAddress address;
-        private BaseBuilder baseBuilder;
-        private Integer cpu;
+        private final IOWorkerImpl otherWorker;
+        private final IOSessionImpl session;
+        private final CompletableFuture<Void> resultFuture;
+        private final CountDownLatch done;
+        private final boolean clientSession;
+        private final SocketChannel socket;
+        private final InetSocketAddress address;
+        private final BaseBuilder baseBuilder;
+        private final Integer cpu;
 
-        void translatePinning(Integer cpu) {
-            this.type = CommandType.PIN;
-            this.cpu = cpu;
+        static IOWorkerCommand pinning(Integer cpu) {
+            return builder().type(CommandType.PIN).cpu(cpu).build();
         }
 
-        void translateMigration(CommandType type, IOWorkerImpl otherWorker, IOSessionImpl session, CompletableFuture<Void> resultFuture) {
-            this.type = type;
-            this.otherWorker = otherWorker;
-            this.session = session;
-            this.resultFuture = resultFuture;
+        static IOWorkerCommand migration(CommandType type, IOSessionImpl session, IOWorkerImpl otherWorker, CompletableFuture<Void> resultFuture) {
+            return builder().type(type).session(session).otherWorker(otherWorker).resultFuture(resultFuture).build();
         }
 
-        void translateDisconnection(IOSessionImpl session, CountDownLatch disconnection) {
-            this.type = CommandType.DISCONNECT;
-            this.session = session;
-            this.disconnection = disconnection;
+        static IOWorkerCommand disconnection(IOSessionImpl session, CountDownLatch disconnection) {
+            return builder().type(CommandType.DISCONNECT).session(session).done(disconnection).build();
         }
 
-        void translateRegistration(boolean clientSession, SocketChannel socket, BaseBuilder baseBuilder) {
-            this.type = CommandType.REGISTER;
-            this.clientSession = clientSession;
-            this.socket = socket;
-            this.baseBuilder = baseBuilder;
+        static IOWorkerCommand pauseRequest(IOSessionImpl session, CountDownLatch applied) {
+            return builder().type(CommandType.PAUSE_OR_RESUME).session(session).done(applied).build();
         }
 
-        void translateConnection(SocketChannel socket, InetSocketAddress address, ClientBuilder clientBuilder) {
-            this.type = CommandType.CONNECT;
-            this.socket = socket;
-            this.address = address;
-            this.baseBuilder = clientBuilder;
+        static IOWorkerCommand registration(boolean clientSession, SocketChannel socket, BaseBuilder baseBuilder) {
+            return builder().type(CommandType.REGISTER).clientSession(clientSession).socket(socket).baseBuilder(baseBuilder).build();
         }
 
-        void clean() {
-            type = null;
-            session = null;
-            otherWorker = null;
-            resultFuture = null;
-            disconnection = null;
-            socket = null;
-            address = null;
-            baseBuilder = null;
-            cpu = null;
+        static IOWorkerCommand connection(SocketChannel socket, InetSocketAddress address, ClientBuilder clientBuilder) {
+            return builder().type(CommandType.CONNECT).socket(socket).address(address).baseBuilder(clientBuilder).build();
         }
     }
 }

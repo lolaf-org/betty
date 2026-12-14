@@ -15,7 +15,7 @@ matching `[x.y.z]:` link definition at the foot of the file.
 
 ### Added
 
-- **`BusyPollSelectStrategy`, experimental, for the lowest latency over a real network.** The IO thread fetches packets from
+- **`BusyPollSelectStrategy`, for the lowest latency over a real network.** The IO thread fetches packets from
   the network card instead of waiting for its interrupt, and holds a core under traffic. Use it with `NapIdLoadBalancer`.
   It needs Linux 6.9 and `--add-opens java.base/sun.nio.ch=ALL-UNNAMED`; without them it logs a warning and waits normally.
 - **`NapIdLoadBalancer.getPinningInstance()` pins each IO thread to the CPU that takes its RX queue's interrupts.** It needs
@@ -30,8 +30,8 @@ matching `[x.y.z]:` link definition at the foot of the file.
 
 - **A TLS client that connects by IP address and checks the server's host name now checks the certificate against that
   address**, not against the name DNS has for it. Connect by name if the certificate only has a name.
-- **The `-XX:AutoBoxCacheMax` warning suggests a much smaller value**, based on the descriptors the process has open. The
-  former one could waste megabytes of heap.
+- **The `-XX:AutoBoxCacheMax` message is now logged at info level instead of warning, and suggests a much smaller value**,
+  based on the descriptors the process has open. The former one could waste megabytes of heap.
 
 ### Fixed
 
@@ -45,11 +45,29 @@ matching `[x.y.z]:` link definition at the foot of the file.
 - **`NapIdLoadBalancer` left IO threads without sessions** when several groups used different network cards.
 - **`MinIOThreadLoadSessionLoadBalancer` underestimated the load** of TLS sessions, and of sessions whose statistics were
   turned off. Turning `IOWorkerStats` off also stopped it from measuring anything.
+- **`MinIOThreadLoadSessionLoadBalancer` counted some writes twice**, when `onRead` sent more messages than the session's
+  queue holds.
 - **`IOWorkerStats` were collected only once**, unless the group used `MinIOThreadLoadSessionLoadBalancer`. They also had no
-  read time for TLS sessions.
+  read time for TLS sessions, and no time at all for a session whose `onConnected` turned them on.
+- **An exception thrown by your `IOWorkerStats` stopped them for good**, and the load measurement with them. It is now logged.
+- **Two IO threads could freeze for good, with all their sessions**, when each stopped, moved or handed over many sessions of
+  the other at once, as a proxy does when many of its connections drop.
+- **A session stopped while rebalancing moved it could stay in memory** and go on counting as a session of its IO thread.
+- **A session could go silent, its connection left open**, when several sessions left the same IO thread at the same moment.
 - **`IOStats.onSocketRead` and `onSocketWrite` received zero as start time**, unless `IOWorkerStats` were on.
 - **`IOEventsListener.onTask` was never called.** If you override it, check that it runs the task and calls its callback: it
   now receives every task given to `IOSession.processTask`.
+- **A session stopped while its IO thread was stopping could stay open**, without `onDisconnected`, and `whenDisconnected`
+  never completed.
+- **`pause` and `resume` could block for ever**: on a disconnected session, when the session's queue was full, when the peer had
+  stopped reading, or when two IO threads did it to a session of each other at once. As a result, `pause` with an immediate deadline
+  no longer sends the messages still queued: they wait for `resume`. Give it a deadline to send them first.
+- **A paused session started again by itself** when rebalancing moved it to another IO thread.
+- **`send` could throw a `StackOverflowError`** while rebalancing moved the session to a busy IO thread.
+- **The low watermark event could never come** after the session's queue refused messages sent from the IO thread with a
+  `ByteBufferBuilder`.
+- **`onWriteFailure` received an empty buffer** for a `send(byte[])` on a stopped session.
+- **`SelectStrategy.wakeupAction` was called again for each new session**, instead of once per selector as documented.
 - **`IOBufferPoolStats.onHitRatio` received `NaN`** when no buffer was asked for during a period. It is no longer called then.
 
 ## [0.9.6] - 2026-11-27

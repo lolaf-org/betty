@@ -26,10 +26,12 @@ import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.lolaf.ringos.clib.CLibrary;
 import org.lolaf.ringos.clib.CLibraryApi;
+import org.mockito.MockedStatic;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.channels.Selector;
+import java.nio.channels.spi.SelectorProvider;
 import java.time.Duration;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -40,6 +42,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
 @EnabledOnOs(OS.LINUX)
@@ -66,6 +69,12 @@ class BusyPollSelectStrategyTest {
     @AfterEach
     void closeSelector() throws IOException {
         selector.close();
+    }
+
+    private void usePollSelector() throws Exception {
+        selector.close();
+        selector = ((SelectorProvider) Class.forName("sun.nio.ch.PollSelectorProvider")
+                .getDeclaredConstructor().newInstance()).openSelector();
     }
 
     private List<String> warnings() {
@@ -129,9 +138,36 @@ class BusyPollSelectStrategyTest {
     }
 
     @Test
-    void warnsWhenTheSelectorDoesNotUseEpoll() {
-        assertThat(new BusyPollSelectStrategy(BUSY_POLL_TIME).wakeupAction(mock(Selector.class))).isNotNull();
+    void tellsToRemoveTheProviderSetOnTheGroupWhenItIsNotEpoll() throws Exception {
+        usePollSelector();
 
-        assertThat(warnings()).singleElement().asString().contains("does not use epoll");
+        assertWorksAsWakeupStrategy(new BusyPollSelectStrategy(BUSY_POLL_TIME));
+
+        assertThat(warnings()).singleElement().asString()
+                .contains("sun.nio.ch.PollSelectorProvider", "remove selectorProvider from the IOWorkersGroupSettings");
+    }
+
+    @Test
+    void tellsToStartTheJvmWithEpollWhenItsDefaultProviderIsNot() throws Exception {
+        usePollSelector();
+        SelectorProvider pollProvider = selector.provider();
+
+        try (MockedStatic<SelectorProvider> jvmDefault = mockStatic(SelectorProvider.class)) {
+            jvmDefault.when(SelectorProvider::provider).thenReturn(pollProvider);
+            new BusyPollSelectStrategy(BUSY_POLL_TIME).wakeupAction(selector);
+        }
+
+        assertThat(warnings()).singleElement().asString().contains("sun.nio.ch.PollSelectorProvider",
+                "-Djava.nio.channels.spi.SelectorProvider=sun.nio.ch.EPollSelectorProvider");
+    }
+
+    @Test
+    void doesNotBlameTheProviderWhenItIsAlreadyEpoll() {
+        Selector unknownEpollSelector = mock(Selector.class);
+        when(unknownEpollSelector.provider()).thenReturn(selector.provider());
+
+        new BusyPollSelectStrategy(BUSY_POLL_TIME).wakeupAction(unknownEpollSelector);
+
+        assertThat(warnings()).singleElement().asString().contains("epoll selector of this JDK");
     }
 }

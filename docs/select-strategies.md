@@ -8,13 +8,12 @@ the rest.
 
 | | `WakeupSelectStrategy` | `IdleStrategySelectStrategy` | `BusyPollSelectStrategy` |
 |---|---|---|---|
-| **How it waits** | The thread sleeps in the selector until a socket is ready | The thread never sleeps in the selector: it looks, then an idle strategy decides to spin, yield or park | The thread sleeps in the selector, but the kernel first polls the network card for a while |
+| **How it waits** | The thread sleeps in the selector until a socket is ready | The thread never sleeps in the selector: it looks, then an idle strategy decides to spin, yield or park | The thread polls the network card itself, inside the kernel, and sleeps in the selector only after a while without a packet |
 | **CPU** | Only what the traffic needs | A whole core with busy spinning, traffic or not; less with other idle strategies | A whole core under traffic, given back once it has been quiet for the busy poll time |
 | **Latency over a network** | Good | Little better: each packet still comes by interrupt | The lowest, above all with many connections |
 | **Latency over loopback** | Good | The lowest | As `WakeupSelectStrategy`: there is no network card to poll |
 | **A send from another thread** | Wakes the selector, which costs a system call | Seen on the next pass, without a system call when spinning | Wakes the selector, which costs a system call |
 | **Needs** | Nothing | Nothing | Linux 6.9, a network card whose driver supports it, one JVM option |
-| **Status** | The default | Stable | Experimental |
 
 In short:
 
@@ -75,9 +74,9 @@ A send or a task from another thread wakes a parked thread, so only incoming dat
 
 ## `BusyPollSelectStrategy`
 
-**Experimental.** A busy spinning thread sees a ready socket at once, but the packet first had to interrupt a CPU and go
-through the kernel to make that socket ready. With kernel busy polling the IO thread itself fetches the packets from the
-queue of the network card, without waiting for the interrupt.
+A busy spinning thread sees a ready socket at once, but the packet first had to interrupt a CPU and go through the kernel to
+make that socket ready. With kernel busy polling the IO thread itself fetches the packets from the queue of the network card,
+without waiting for the interrupt.
 
 ```java
 IOWorkersGroup ioWorkers = IOWorkersGroupSettings.builder()
@@ -92,14 +91,31 @@ IOWorkersGroup ioWorkers = IOWorkersGroupSettings.builder()
         .newInstance();
 ```
 
+### How it waits
+
+Each `select` polls the card until one of these happens:
+
+- **A socket is ready**: betty handles it, and the next `select` polls again for the full busy poll time.
+- **Another thread wakes the selector**, for a send, a task or a stop.
+- **The busy poll time passes** without either. The kernel then forgets which queue it was polling, and the thread sleeps as
+  with `WakeupSelectStrategy` until an interrupt brings the next packet. Polling then resumes.
+
+So under steady traffic the thread never sleeps. It also sleeps before the first packet, when the kernel does not know yet
+which queue to poll.
+
+While it sleeps, it wakes every 10 ms for its periodic checks. That timeout is fixed, and has no effect during the polling.
+
 ### What it needs
 
 - **Linux 6.9 or later** and a network card whose driver supports busy polling. Loopback has nothing to poll.
+- **The JDK's epoll selector**, which is the default on Linux. If your application chose another one, with
+  `-Djava.nio.channels.spi.SelectorProvider` or `IOWorkersGroupSettings.selectorProvider`, the warning says which to change.
 - **`--add-opens java.base/sun.nio.ch=ALL-UNNAMED`**, or `=org.lolaf.betty.api` when betty is on the module path.
 - **No privilege**, no system setting and no extra library.
 
-When the JVM option, the kernel or the C library is missing, it logs one warning that names the cause and then waits as
-`WakeupSelectStrategy` does. Loopback and a driver without support give no warning: there is just no gain.
+When the epoll selector, the JVM option, the kernel or the C library is missing, it logs one warning that names the
+cause and then waits as `WakeupSelectStrategy` does. Loopback and a driver without support give no warning: there is just no
+gain.
 
 ### Getting the most from it
 

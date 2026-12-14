@@ -50,7 +50,7 @@ import java.util.concurrent.locks.LockSupport;
  *
  * <p>One invocation hands the session 4 MB and waits for the last byte to reach the socket, so the score is the time
  * to push a payload through a socket that keeps saying no. The consumer sets the floor; what is being compared is how
- * much the writer adds to it, and `STOCK` against `LOW_LATENCY` is where that shows - a busy-spun selector notices the
+ * much the writer adds to it, and `STOCK` against `BUSY_SPIN` is where that shows - a busy-spun selector notices the
  * window reopening on its next pass, a blocking one has to be woken.
  */
 @Slf4j
@@ -80,7 +80,7 @@ public class BackPressureBenchmark {
 
     private static final Deadline STOP_DEADLINE = Deadline.of(Duration.ofSeconds(1));
 
-    @Param({"STOCK", "LOW_LATENCY"})
+    @Param({"STOCK", "BUSY_SPIN"})
     ClientSettings clientSettings;
 
     private SlowConsumerServer server;
@@ -149,7 +149,7 @@ public class BackPressureBenchmark {
     }
 
     private static SelectStrategy selectStrategy(ClientSettings clientSettings) {
-        return clientSettings == ClientSettings.LOW_LATENCY
+        return clientSettings == ClientSettings.BUSY_SPIN
                 ? new IdleStrategySelectStrategy(BusySpinIdleStrategy::getInstance)
                 : new WakeupSelectStrategy(1);
     }

@@ -16,6 +16,8 @@
 package org.lolaf.betty.impl;
 
 import org.junit.jupiter.api.Test;
+import org.lolaf.betty.api.ServerBuilder;
+import org.lolaf.betty.api.io.IOSession;
 import org.lolaf.betty.api.io.IOWorker;
 import org.lolaf.betty.api.io.IOWorkerLoadBalancer;
 import org.lolaf.betty.api.io.IOWorkersGroup;
@@ -26,20 +28,27 @@ import org.lolaf.betty.api.stats.IOWorkerStats;
 
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 
 class IOWorkerStatsTest extends AbstractTest {
 
     private static final Duration RESOLUTION = Duration.ofMillis(50);
 
     private final AtomicInteger collections;
+    private final AtomicLong readTime;
+    private volatile boolean failing;
     private IOWorkersGroup serverGroup;
 
     IOWorkerStatsTest() {
         this.collections = new AtomicInteger();
+        this.readTime = new AtomicLong();
+        this.failing = false;
     }
 
     @Test
@@ -90,6 +99,31 @@ class IOWorkerStatsTest extends AbstractTest {
         assertThat(collections).hasValue(0);
     }
 
+    @Test
+    void aFailingCollectionDoesNotStopTheNextOnes() {
+        failing = true;
+        connectWith(MinRegisteredSessionLoadBalancer.getInstance(), true);
+
+        await().untilAtomic(collections, greaterThan(5));
+    }
+
+    @Test
+    void statisticsEnabledFromOnConnectedMeasureThatSession() {
+        ServerBuilder serverBuilder = serverBuilderWith(MinRegisteredSessionLoadBalancer.getInstance(), false).toBuilder()
+                .ioStatsProvider(session -> operation -> System.nanoTime())
+                .build();
+        doAnswer(invocation -> {
+            server.enableIOWorkerStats(true);
+            return null;
+        }).when(serverBuilder.getIoEventsListener()).onConnected(any());
+        setupTestEnvAndWaitForConnections(getTestClientBuilder(), serverBuilder);
+
+        await().until(() -> {
+            clientIOsession.send(new byte[512]);
+            return readTime.get() > 0;
+        });
+    }
+
     private void assertNoMoreCollections() {
         await().pollDelay(RESOLUTION).until(() -> true);
         int collectionsBefore = collections.get();
@@ -98,6 +132,10 @@ class IOWorkerStatsTest extends AbstractTest {
     }
 
     private void connectWith(IOWorkerLoadBalancer loadBalancer, boolean enabledByDefault) {
+        setupTestEnvAndWaitForConnections(getTestClientBuilder(), serverBuilderWith(loadBalancer, enabledByDefault));
+    }
+
+    private ServerBuilder serverBuilderWith(IOWorkerLoadBalancer loadBalancer, boolean enabledByDefault) {
         serverGroup = IOWorkersGroupSettings.builder()
                 .id("stats-" + port)
                 .ioWorkerLoadBalancer(loadBalancer)
@@ -105,9 +143,7 @@ class IOWorkerStatsTest extends AbstractTest {
                 .ioWorkerStatisticsProvider(worker -> new CountingStats(enabledByDefault))
                 .build()
                 .newInstance();
-        setupTestEnvAndWaitForConnections(getTestClientBuilder(), getTestServerBuilder().toBuilder()
-                .ioWorkersGroup(serverGroup)
-                .build());
+        return getTestServerBuilder().toBuilder().ioWorkersGroup(serverGroup).build();
     }
 
     private final class CountingStats implements IOWorkerStats {
@@ -131,6 +167,14 @@ class IOWorkerStatsTest extends AbstractTest {
         @Override
         public void onStatsCollectionStart(IOWorker ioWorker, long statsTime) {
             collections.incrementAndGet();
+            if (failing) {
+                throw new IllegalStateException("broken statistics");
+            }
+        }
+
+        @Override
+        public void onReadCPUTimeTaken(IOWorker ioWorker, IOSession ioSession, long cpuTimeTakenInNanos) {
+            readTime.addAndGet(cpuTimeTakenInNanos);
         }
     }
 }

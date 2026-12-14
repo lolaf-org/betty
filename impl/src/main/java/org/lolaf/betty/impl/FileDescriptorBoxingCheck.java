@@ -47,7 +47,7 @@ class FileDescriptorBoxingCheck {
             warning(selector.getClass().getName(),
                     os.map(UnixOperatingSystemMXBean::getMaxFileDescriptorCount).orElse(UNKNOWN),
                     os.map(UnixOperatingSystemMXBean::getOpenFileDescriptorCount).orElse(UNKNOWN),
-                    FileDescriptorBoxingCheck::isCached).ifPresent(log::warn);
+                    FileDescriptorBoxingCheck::isCached).ifPresent(log::info);
         }
     }
 
@@ -65,9 +65,9 @@ class FileDescriptorBoxingCheck {
             return Optional.empty();
         }
         return Optional.of(String.format("The JDK selector allocates an Integer on every ready event of a file descriptor"
-                + " above 127, so the IO threads make garbage. Set -XX:AutoBoxCacheMax above the highest descriptor this"
-                + " process will use: it has %d open, and each connection adds one. Setting it to the descriptor limit,"
-                + " %d, would waste heap: the JVM creates every cached Integer at startup, about 20 bytes each",
+                        + " above 127, so the IO threads make garbage. Set -XX:AutoBoxCacheMax above the highest descriptor this"
+                        + " process will use: it has %d open, and each connection adds one. Setting it to the descriptor limit,"
+                        + " %d, would waste heap: the JVM creates every cached Integer at startup, about 20 bytes each",
                 openFileDescriptors, maxFileDescriptors));
     }
 

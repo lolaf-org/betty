@@ -15,6 +15,7 @@
  */
 package org.lolaf.betty.benchmarks.impl;
 
+import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.lolaf.betty.benchmarks.CorePinning;
 import org.openjdk.jmh.annotations.*;
@@ -29,24 +30,14 @@ public class AbstractClientBenchmark {
     public static final int IO_WRITE_BUFFER_POOL_SIZE = 128;
     public static final int IO_WRITE_BUFFER_SIZE = READ_BUFFER_SIZE;
 
-    public static final int IO_THREAD_CORE_AFFINITY = Runtime.getRuntime().availableProcessors() / 2 - 2;
-    public static final int JMH_CORE_AFFINITY = Runtime.getRuntime().availableProcessors() / 2 - 1;
+    public static final int IO_THREAD_CORE_AFFINITY = CorePinning.cpuFromLastCore(1);
+    public static final int JMH_CORE_AFFINITY = CorePinning.cpuFromLastCore(0);
 
     BenchmarkServer server;
 
-    @Param({"STOCK", "LOW_LATENCY"})
+    @Getter
+    @Param({"STOCK", "BUSY_SPIN", "BUSY_POLL"})
     ClientSettings clientSettings;
-
-    @Param({"JDK_STOCK", "JDK_EPOLL"})
-    ClientSelectorSettings clientSelectorSettings;
-
-    public ClientSettings getClientSettings() {
-        return clientSettings;
-    }
-
-    public ClientSelectorSettings getClientSelectorSettings() {
-        return clientSelectorSettings;
-    }
 
     public boolean enableBenchmarkThreadCoreAffinity() {
         return true;
@@ -58,22 +49,30 @@ public class AbstractClientBenchmark {
             log.info("Setting JMH core affinity to core " + JMH_CORE_AFFINITY);
             CorePinning.pinCurrentThreadTo(JMH_CORE_AFFINITY);
         }
-        log.info("Starting benchmark for {}:{}, calling system gc", clientSettings, clientSelectorSettings);
+        log.info("Starting benchmark for {}, calling system gc", clientSettings);
         System.gc();
         log.info("System gc done");
         if (!isSupported(clientSettings)) {
             throw new IllegalStateException("Client settings " + clientSettings + " is not supported by client implementation " + this.getClass().getSimpleName());
         }
-        String selectorProvider = clientSelectorSettings.equals(ClientSelectorSettings.JDK_EPOLL) ? "sun.nio.ch.EPollSelectorProvider" : "sun.nio.ch.PollSelectorProvider";
-        System.setProperty("java.nio.channels.spi.SelectorProvider", selectorProvider);
-
         try {
             setupServer();
-            setupClient(clientSettings);
+            startClientOnIOCore();
         } catch (IOException e) {
             throw new IllegalStateException("Failed to setup env", e);
         }
         waitForClientConnection();
+    }
+
+    // a thread inherits the pinning of the one that starts it: this pins the IO threads of every client, whatever starts them
+    private void startClientOnIOCore() throws IOException {
+        if (!enableBenchmarkThreadCoreAffinity()) {
+            setupClient(clientSettings);
+            return;
+        }
+        CorePinning.pinCurrentThreadTo(IO_THREAD_CORE_AFFINITY);
+        setupClient(clientSettings);
+        CorePinning.pinCurrentThreadTo(JMH_CORE_AFFINITY);
     }
 
     public void setupServer() throws IOException {

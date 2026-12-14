@@ -75,7 +75,7 @@ public class ExternalThreadSendBenchmark {
 
     private static final Deadline STOP_DEADLINE = Deadline.of(Duration.ofSeconds(1));
 
-    @Param({"STOCK", "LOW_LATENCY"})
+    @Param({"STOCK", "BUSY_SPIN"})
     ClientSettings clientSettings;
 
     private SinkServer sink;
@@ -145,7 +145,7 @@ public class ExternalThreadSendBenchmark {
     }
 
     private static SelectStrategy selectStrategy(ClientSettings clientSettings) {
-        return clientSettings == ClientSettings.LOW_LATENCY
+        return clientSettings == ClientSettings.BUSY_SPIN
                 ? new IdleStrategySelectStrategy(BusySpinIdleStrategy::getInstance)
                 : new WakeupSelectStrategy(1);
     }

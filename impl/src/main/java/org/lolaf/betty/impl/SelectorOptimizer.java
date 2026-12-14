@@ -112,8 +112,7 @@ class SelectorOptimizer {
         public boolean contains(Object o) {
             SelectionKey[] array = keys;
             for (int i = 0, s = size; i < s; i++) {
-                SelectionKey k = array[i];
-                if (k.equals(o)) {
+                if (array[i] == o) {
                     return true;
                 }
             }

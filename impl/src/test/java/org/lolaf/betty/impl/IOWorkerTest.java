@@ -18,9 +18,12 @@ package org.lolaf.betty.impl;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.lolaf.betty.api.ClientBuilder;
 import org.lolaf.betty.api.io.IOEventsListener;
 import org.lolaf.betty.api.io.IOSession;
+import org.lolaf.betty.api.io.IOWriter;
+import org.lolaf.betty.api.settings.IOSettings;
 import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
 import org.lolaf.betty.api.settings.SSLSettings;
 import org.lolaf.betty.api.ss.IdleStrategySelectStrategy;
@@ -33,6 +36,8 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.StandardSocketOptions;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channel;
+import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.time.Duration;
@@ -40,14 +45,18 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.awaitility.Awaitility.await;
@@ -74,6 +83,8 @@ class IOWorkerTest {
     private SocketChannel peer;
     private SocketChannel registeredSocket;
     private IOWorkerImpl worker;
+    private List<IOWorkerImpl> otherWorkers;
+    private List<Channel> otherChannels;
 
     private static void close(java.nio.channels.Channel channel) throws IOException {
         if (channel != null && channel.isOpen()) {
@@ -83,6 +94,8 @@ class IOWorkerTest {
 
     @BeforeEach
     void before() throws IOException {
+        otherWorkers = new ArrayList<>();
+        otherChannels = new ArrayList<>();
         peerListener = ServerSocketChannel.open();
         peerListener.bind(new InetSocketAddress("localhost", 0));
     }
@@ -91,6 +104,10 @@ class IOWorkerTest {
     void after() throws IOException {
         if (worker != null && worker.isStarted()) {
             worker.stop(Deadline.immediate());
+        }
+        otherWorkers.forEach(otherWorker -> otherWorker.stop(Deadline.immediate()));
+        for (Channel channel : otherChannels) {
+            close(channel);
         }
         close(peer);
         close(registeredSocket);
@@ -697,6 +714,7 @@ class IOWorkerTest {
             assertThat(disconnected.await(10, TimeUnit.SECONDS)).isTrue();
             assertThat(disconnectedOn.get()).as("disconnected on the target IO thread").isSameAs(targetThread.get());
             assertThat(migration).isCompleted();
+            assertThat(target.getRegisteredSessions()).as("the target worker let the session go").doesNotContain(migrating);
             assertThat(peer.read(ByteBuffer.allocate(1))).as("the peer sees the socket closed").isEqualTo(-1);
         } finally {
             release.countDown();
@@ -816,8 +834,8 @@ class IOWorkerTest {
     }
 
     @Test
-    void migratingMoreSessionsThanTheCommandQueueHoldsFromTheirOwnIOThreadRefusesInsteadOfHanging() throws Exception {
-        int migrations = 17;
+    void manySessionsCanBeMigratedAtOnceFromTheirOwnIOThread() throws Exception {
+        int migrations = 50;
         startWorker("crowded-worker");
         IOWorkerImpl target = new IOWorkerImpl("crowded-target", IOWorkersGroupSettings.builder().id("crowded-target").build(),
                 IOWorkersGroupSettings.IOThreadGroup.builder().build()).start();
@@ -847,13 +865,114 @@ class IOWorkerTest {
             writeToPeer("migrate them all");
 
             assertThat(submitted.await(10, TimeUnit.SECONDS)).as("the IO thread did not wait for itself").isTrue();
-            assertThat(futures.get(migrations - 1)).isCompletedExceptionally();
-            CompletableFuture.allOf(futures.subList(0, migrations - 1).toArray(new CompletableFuture[0])).get(10, TimeUnit.SECONDS);
-            assertThat(target.getRegisteredSessionsCount()).isEqualTo(migrations - 1);
+            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).get(10, TimeUnit.SECONDS);
+            assertThat(target.getRegisteredSessionsCount()).isEqualTo(migrations);
         } finally {
             target.stop(Deadline.immediate());
             for (SocketChannel socket : sockets) {
                 close(socket);
+            }
+        }
+    }
+
+    /**
+     * What a proxy does when many of its connections drop at once.
+     */
+    @Test
+    @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void twoIOThreadsStoppingManySessionsOfEachOtherDoNotWaitForEachOther() throws Exception {
+        int sessionsPerWorker = 50;
+        startWorker("stopping-each-other");
+        IOWorkerImpl otherWorker = new IOWorkerImpl("stopping-each-other-too", IOWorkersGroupSettings.builder().id("stopping-each-other-too").build(),
+                IOWorkersGroupSettings.IOThreadGroup.builder().build()).start();
+        List<SocketChannel> sockets = new ArrayList<>();
+        try {
+            for (IOWorkerImpl ioWorker : List.of(worker, otherWorker)) {
+                for (int i = 0; i < sessionsPerWorker; i++) {
+                    SocketChannel socket = SocketChannel.open(peerListener.getLocalAddress());
+                    sockets.add(socket);
+                    sockets.add(peerListener.accept());
+                    ioWorker.register(true, socket, clientBuilder(new CountingListener()));
+                }
+                await().atMost(Duration.ofSeconds(10)).until(() -> ioWorker.getRegisteredSessionsCount() == sessionsPerWorker);
+            }
+            List<IOSession> sessions = worker.getRegisteredSessions();
+            List<IOSession> otherSessions = otherWorker.getRegisteredSessions();
+            CyclicBarrier bothInACallback = new CyclicBarrier(2);
+
+            sessions.get(0).processTask(() -> stopAll(otherSessions, bothInACallback));
+            otherSessions.get(0).processTask(() -> stopAll(sessions, bothInACallback));
+
+            for (IOSession session : sessions) {
+                assertThat(session.whenDisconnected().toCompletableFuture()).succeedsWithin(Duration.ofSeconds(10));
+            }
+            for (IOSession session : otherSessions) {
+                assertThat(session.whenDisconnected().toCompletableFuture()).succeedsWithin(Duration.ofSeconds(10));
+            }
+        } finally {
+            worker.stop(Deadline.immediate());
+            otherWorker.stop(Deadline.immediate());
+            for (SocketChannel socket : sockets) {
+                close(socket);
+            }
+        }
+    }
+
+    private static void stopAll(List<IOSession> sessions, CyclicBarrier bothInACallback) {
+        try {
+            bothInACallback.await(10, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+        sessions.forEach(session -> session.stop(Deadline.immediate()));
+    }
+
+    @Test
+    void sessionsWithDataToReadMoveInTheSameCycle() throws Exception {
+        int migrations = 8;
+        startWorker("moving-together");
+        IOWorkerImpl target = new IOWorkerImpl("moving-together-target", IOWorkersGroupSettings.builder().id("moving-together-target").build(),
+                IOWorkersGroupSettings.IOThreadGroup.builder().build()).start();
+        List<SocketChannel> sockets = new ArrayList<>();
+        List<SocketChannel> peers = new ArrayList<>();
+        CountingListener moved = new CountingListener();
+        try {
+            for (int i = 0; i < migrations; i++) {
+                sockets.add(SocketChannel.open(peerListener.getLocalAddress()));
+                peers.add(peerListener.accept());
+                worker.register(true, sockets.get(i), ClientBuilder.builder().id("moving-" + i).ioEventsListener(moved).build());
+            }
+            await().atMost(Duration.ofSeconds(10)).until(() -> worker.getRegisteredSessionsCount() == migrations);
+            List<IOSession> toMigrate = worker.getRegisteredSessions();
+            CompletableFuture<List<CompletableFuture<Void>>> submitted = new CompletableFuture<>();
+            registeredSocket = SocketChannel.open(peerListener.getLocalAddress());
+            peer = peerListener.accept();
+            worker.register(true, registeredSocket, ClientBuilder.builder().id("moving-trigger").ioEventsListener((session, message, localReceiveTimeInNanos) -> {
+                message.position(message.limit());
+                try {
+                    for (SocketChannel movingPeer : peers) {
+                        movingPeer.write(ByteBuffer.wrap(new byte[]{1}));
+                    }
+                } catch (IOException e) {
+                    submitted.completeExceptionally(e);
+                }
+                submitted.complete(toMigrate.stream().map(moving -> worker.migrateIOSession(moving, target)).collect(Collectors.toList()));
+            }).build());
+            await().atMost(Duration.ofSeconds(10)).until(() -> worker.getRegisteredSessionsCount() == migrations + 1);
+
+            writeToPeer("move them all");
+
+            for (CompletableFuture<Void> migration : submitted.get(10, TimeUnit.SECONDS)) {
+                assertThat(migration).succeedsWithin(Duration.ofSeconds(10));
+            }
+            await().atMost(Duration.ofSeconds(10)).until(() -> moved.bytesRead.get() == migrations);
+        } finally {
+            target.stop(Deadline.immediate());
+            for (SocketChannel socket : sockets) {
+                close(socket);
+            }
+            for (SocketChannel movingPeer : peers) {
+                close(movingPeer);
             }
         }
     }
@@ -879,6 +998,349 @@ class IOWorkerTest {
         await().atMost(Duration.ofSeconds(10)).until(() -> readOn.get() != null);
 
         assertThat(connectedOn.get()).isSameAs(readOn.get());
+    }
+
+    private IOWorkerImpl startOtherWorker(String name) {
+        IOWorkerImpl otherWorker = new IOWorkerImpl(name, IOWorkersGroupSettings.builder().id(name).build(),
+                IOWorkersGroupSettings.IOThreadGroup.builder().build()).start();
+        otherWorkers.add(otherWorker);
+        return otherWorker;
+    }
+
+    /**
+     * A session beside the one of {@link #registerSession}, its two sockets closed after the test.
+     */
+    private IOSession registerOtherSession(IOWorkerImpl target, IOEventsListener listener) throws IOException {
+        Set<IOSession> before = new HashSet<>(target.getRegisteredSessions());
+        SocketChannel socket = SocketChannel.open(peerListener.getLocalAddress());
+        otherChannels.add(socket);
+        otherChannels.add(peerListener.accept());
+        target.register(true, socket, clientBuilder(listener));
+        await().until(() -> target.getRegisteredSessionsCount() == before.size() + 1);
+        return target.getRegisteredSessions().stream().filter(session -> !before.contains(session)).findFirst().orElseThrow();
+    }
+
+    /**
+     * Keeps the session's IO thread inside a task until the latch is released or the thread interrupted.
+     */
+    private static void holdIOThread(IOSession session, CountDownLatch release) throws InterruptedException {
+        CountDownLatch holding = new CountDownLatch(1);
+        session.processTask(() -> {
+            holding.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertThat(holding.await(10, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    void sessionsWhoseStopIsStillQueuedWhenTheWorkerStopsAreDisconnected() throws Exception {
+        worker = new IOWorkerImpl("queued-stops", IOWorkersGroupSettings.builder().id("queued-stops").build(),
+                IOWorkersGroupSettings.IOThreadGroup.builder().build(), 1).start();
+        IOSession holder = registerOtherSession(worker, new CountingListener());
+        List<IOSession> sessions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            sessions.add(registerOtherSession(worker, new CountingListener()));
+        }
+        holdIOThread(holder, new CountDownLatch(1));
+        for (IOSession session : sessions) {
+            session.stop(Deadline.immediate());
+        }
+
+        worker.stop(Deadline.immediate());
+
+        assertThat(sessions).allSatisfy(session -> assertThat(session.whenDisconnected().toCompletableFuture()).isCompleted());
+    }
+
+    @Test
+    void aSessionStillFlushingItsStopWhenTheWorkerStopsIsDisconnected() throws Exception {
+        rebindWithoutReceiveBufferAutotuning();
+        startWorker("flushing-stop");
+        AtomicInteger failed = new AtomicInteger();
+        IOSession session = registerSession(new CountingListener());
+        sendUntilThePeerStopsTakingWrites(session, failed);
+        Thread stopper = new Thread(() -> session.stop(Deadline.of(Duration.ofSeconds(60))), "flushing-stopper");
+        stopper.start();
+        await().until(() -> !session.isStarted() && stopper.getState() == Thread.State.TIMED_WAITING);
+
+        worker.stop(Deadline.immediate());
+
+        assertThat(session.whenDisconnected().toCompletableFuture()).isCompleted();
+        assertThat(registeredSocket.isOpen()).isFalse();
+        stopper.join(10_000);
+        assertThat(stopper.isAlive()).as("the stop returns without waiting out its deadline").isFalse();
+    }
+
+    @Test
+    @Timeout(value = 20, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void pausingOrResumingADisconnectedSessionReturns() throws Exception {
+        startWorker("pause-disconnected");
+        IOSession session = registerSession(new CountingListener());
+        session.stop(Deadline.immediate());
+        await().until(() -> session.whenDisconnected().toCompletableFuture().isDone());
+
+        session.pause(Deadline.immediate());
+        session.resume();
+    }
+
+    @Test
+    void aPausedSessionStaysPausedOnceMovedToAnotherWorker() throws Exception {
+        startWorker("paused-source");
+        IOWorkerImpl target = startOtherWorker("paused-target");
+        CountingListener listener = new CountingListener();
+        IOSession session = registerSession(listener);
+        session.pause(Deadline.immediate());
+        session.send(new byte[3]);
+        writeToPeer("hello");
+
+        worker.migrateIOSession(session, target).get(10, TimeUnit.SECONDS);
+
+        peer.configureBlocking(false);
+        await().pollDelay(Duration.ofMillis(300)).untilAsserted(() -> assertThat(listener.bytesRead).hasValue(0));
+        assertThat(peer.read(ByteBuffer.allocate(3))).as("nothing is written either").isZero();
+
+        session.resume();
+
+        await().untilAsserted(() -> assertThat(listener.bytesRead).hasValue(5));
+        await().untilAsserted(() -> assertThat(peer.read(ByteBuffer.allocate(3))).isEqualTo(3));
+    }
+
+    @Test
+    void aPausedSessionCanBeResumedWhileItMoves() throws Exception {
+        CountingListener listener = new CountingListener();
+        CountDownLatch release = new CountDownLatch(1);
+        IOSession session = pausedSessionMovingToABusyWorker(listener, release);
+        writeToPeer("hello");
+
+        Thread resumer = startDaemon(session::resume);
+        resumer.join(10_000);
+        assertThat(resumer.isAlive()).as("resume does not wait for the move").isFalse();
+        release.countDown();
+
+        await().untilAsserted(() -> assertThat(listener.bytesRead).hasValue(5));
+    }
+
+    @Test
+    void aTaskGivenToAPausedSessionWhileItMovesIsRun() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        IOSession session = pausedSessionMovingToABusyWorker(new CountingListener(), release);
+        CountDownLatch ran = new CountDownLatch(1);
+
+        session.processTask(ran::countDown);
+        release.countDown();
+
+        assertThat(ran.await(10, TimeUnit.SECONDS)).isTrue();
+    }
+
+    private IOSession pausedSessionMovingToABusyWorker(IOEventsListener listener, CountDownLatch release) throws Exception {
+        startWorker("paused-move-source");
+        IOWorkerImpl target = startOtherWorker("paused-move-target");
+        IOSession session = registerSession(listener);
+        session.pause(Deadline.immediate());
+        holdIOThread(registerOtherSession(target, new CountingListener()), release);
+        worker.migrateIOSession(session, target);
+        await().until(() -> worker.getRegisteredSessionsCount() == 0);
+        return session;
+    }
+
+    private static Thread startDaemon(Runnable action) {
+        Thread thread = new Thread(action, "io-worker-test-caller");
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
+    }
+
+    @Test
+    void aPausedSessionWhoseQueueFilledUpCanBeResumed() throws Exception {
+        startWorker("full-paused");
+        IOSession session = registerSession(new CountingListener());
+        int messages = 10 * IOSettings.DEFAULT_TASKS_RING_BUFFER_SIZE;
+        session.pause(Deadline.immediate());
+        Thread producer = startDaemon(() -> {
+            for (int i = 0; i < messages; i++) {
+                session.send(new byte[1]);
+            }
+        });
+        await().until(() -> producer.getState() == Thread.State.TIMED_WAITING);
+
+        Thread resumer = startDaemon(session::resume);
+
+        resumer.join(10_000);
+        assertThat(resumer.isAlive()).as("resume returned").isFalse();
+        peer.configureBlocking(false);
+        ByteBuffer received = ByteBuffer.allocate(messages + 1);
+        await().untilAsserted(() -> {
+            peer.read(received);
+            assertThat(received.position()).isEqualTo(messages);
+        });
+    }
+
+    @Test
+    void aSessionWhosePeerStoppedReadingCanBePausedAndResumed() throws Exception {
+        rebindWithoutReceiveBufferAutotuning();
+        startWorker("pause-blocked-writes");
+        IOSession session = registerSession(new CountingListener());
+        sendUntilThePeerStopsTakingWrites(session, new AtomicInteger());
+
+        Thread pauser = startDaemon(() -> {
+            session.pause(Deadline.immediate());
+            session.resume();
+        });
+        pauser.join(10_000);
+        assertThat(pauser.isAlive()).as("pause and resume returned").isFalse();
+
+        ByteBuffer drained = ByteBuffer.allocate(64 * 1024);
+        peer.configureBlocking(false);
+        await().until(() -> {
+            while (peer.read(drained.clear()) > 0) {
+                // until the socket is empty
+            }
+            return session.waitForAllMessagesSent(Deadline.immediate());
+        });
+    }
+
+    @Test
+    void aTaskQueuedJustBeforeAPauseIsRun() throws Exception {
+        startWorker("task-before-pause");
+        IOSession session = registerSession(new CountingListener());
+
+        for (int i = 0; i < 1_000; i++) {
+            CountDownLatch ran = new CountDownLatch(1);
+            session.processTask(ran::countDown);
+            session.pause(Deadline.immediate());
+            assertThat(ran.await(10, TimeUnit.SECONDS)).as("task %s", i).isTrue();
+            session.resume();
+        }
+    }
+
+    @Test
+    void twoIOThreadsCanResumeSessionsOfEachOtherAtOnce() throws Exception {
+        startWorker("mutual-resume-1");
+        IOWorkerImpl other = startOtherWorker("mutual-resume-2");
+        IOSession first = registerSession(new CountingListener());
+        IOSession second = registerOtherSession(other, new CountingListener());
+        CyclicBarrier bothInATask = new CyclicBarrier(2);
+        CountDownLatch done = new CountDownLatch(2);
+
+        first.processTask(() -> resumeFromATask(second, bothInATask, done));
+        second.processTask(() -> resumeFromATask(first, bothInATask, done));
+
+        assertThat(done.await(10, TimeUnit.SECONDS)).isTrue();
+    }
+
+    private static void resumeFromATask(IOSession session, CyclicBarrier bothInATask, CountDownLatch done) {
+        try {
+            bothInATask.await(10, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+        session.resume();
+        done.countDown();
+    }
+
+    @Test
+    void aMessageSentWhileItsSessionWaitsForABusyWorkerIsDelivered() throws Exception {
+        startWorker("slow-move-source");
+        IOWorkerImpl target = startOtherWorker("slow-move-target");
+        IOSession session = registerSession(new CountingListener());
+        CountDownLatch release = new CountDownLatch(1);
+        holdIOThread(registerOtherSession(target, new CountingListener()), release);
+        worker.migrateIOSession(session, target);
+        await().until(() -> worker.getRegisteredSessionsCount() == 0);
+
+        session.send(new byte[3]);
+        release.countDown();
+
+        peer.configureBlocking(false);
+        await().untilAsserted(() -> assertThat(peer.read(ByteBuffer.allocate(3))).isEqualTo(3));
+    }
+
+    @Test
+    void anIOThreadCanSendToASessionThatIsMovingToIt() throws Exception {
+        startWorker("send-to-moving-source");
+        IOWorkerImpl target = startOtherWorker("send-to-moving-target");
+        IOSession moving = registerSession(new CountingListener());
+        IOSession sender = registerOtherSession(target, new CountingListener());
+        CountDownLatch sent = new CountDownLatch(1);
+        sender.processTask(() -> {
+            worker.migrateIOSession(moving, target);
+            await().until(() -> worker.getRegisteredSessionsCount() == 0);
+            moving.send(new byte[3]);
+            sent.countDown();
+        });
+
+        assertThat(sent.await(10, TimeUnit.SECONDS)).as("the IO thread is not blocked by its own send").isTrue();
+        peer.configureBlocking(false);
+        await().untilAsserted(() -> assertThat(peer.read(ByteBuffer.allocate(3))).isEqualTo(3));
+    }
+
+    @Test
+    void buildersRefusedByAFullQueueDoNotHoldTheLowWatermarkBack() throws Exception {
+        startWorker("refused-builders");
+        List<Boolean> watermarks = new CopyOnWriteArrayList<>();
+        registeredSocket = SocketChannel.open(peerListener.getLocalAddress());
+        peer = peerListener.accept();
+        worker.register(true, registeredSocket, clientBuilder(new CountingListener() {
+            @Override
+            public void onWatermarkEvent(IOSession session, boolean highWatermarkReached, long inFlightBytes) {
+                watermarks.add(highWatermarkReached);
+            }
+        }).toBuilder().ioSettings(IOSettings.builder().orderedWrites(true).tasksRingBufferSize(4)
+                .writeHighWatermark(100).writeLowWatermark(10).build()).build());
+        await().until(() -> worker.getRegisteredSessionsCount() == 1);
+        IOSession session = worker.getRegisteredSessions().get(0);
+        AtomicInteger sent = new AtomicInteger();
+        AtomicInteger refused = new AtomicInteger();
+
+        session.processTask(() -> {
+            for (int i = 0; i < 20; i++) {
+                session.send(new FiftyBytesBuilder(), null,
+                        (message, error, context) -> (error == null ? sent : refused).incrementAndGet());
+            }
+        });
+
+        await().until(() -> sent.get() + refused.get() == 20);
+        assertThat(refused).hasPositiveValue();
+        await().untilAsserted(() -> assertThat(watermarks).containsExactly(true, false));
+    }
+
+    @Test
+    void theBytesSentToAStoppedSessionAreReportedWhole() throws Exception {
+        startWorker("send-after-stop");
+        AtomicReference<String> failed = new AtomicReference<>();
+        IOSession session = registerSession(new CountingListener() {
+            @Override
+            public void onWriteFailure(IOSession ioSession, ByteBuffer message) {
+                failed.set(java.nio.charset.StandardCharsets.UTF_8.decode(message).toString());
+            }
+        });
+        session.stop(Deadline.immediate());
+
+        session.send("too late".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        assertThat(failed).hasValue("too late");
+    }
+
+    @Test
+    void theSelectStrategyIsAskedForOneWakeupActionPerSelector() throws Exception {
+        AtomicInteger asked = new AtomicInteger();
+        worker = new IOWorkerImpl("one-wakeup", IOWorkersGroupSettings.builder().id("one-wakeup").build(),
+                IOWorkersGroupSettings.IOThreadGroup.builder().selectStrategy(new WakeupSelectStrategy(10) {
+                    @Override
+                    public Runnable wakeupAction(Selector selector) {
+                        asked.incrementAndGet();
+                        return super.wakeupAction(selector);
+                    }
+                }).build()).start();
+
+        for (int i = 0; i < 3; i++) {
+            registerOtherSession(worker, new CountingListener());
+        }
+
+        assertThat(asked).hasValue(1);
     }
 
     /**
@@ -1221,6 +1683,23 @@ class IOWorkerTest {
             if (interrupted) {
                 Thread.currentThread().interrupt();
             }
+        }
+    }
+
+    private static class FiftyBytesBuilder implements IOWriter.ByteBufferBuilder {
+        @Override
+        public ByteBuffer build() {
+            return ByteBuffer.allocate(50).put(new byte[50]);
+        }
+
+        @Override
+        public int getEstimatedByteBufferSize() {
+            return 50;
+        }
+
+        @Override
+        public boolean isPooledByteBuffer() {
+            return false;
         }
     }
 

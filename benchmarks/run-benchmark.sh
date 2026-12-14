@@ -4,7 +4,8 @@ if [ -n "$JAVA_HOME" ]; then
 else
   JAVA="java"
 fi
+RTT_CPUS="${BENCHMARK_RTT_CPUS:-6-11,18-23}"
 for BENCHMARK in ClientRTTBenchmark ClientThroughputBenchmark; do
-  "$JAVA" -jar target/benchmarks.jar -rf json -prof gc "$BENCHMARK"
+  taskset -c "$RTT_CPUS" "$JAVA" -jar target/benchmarks.jar -rf json -prof gc "$BENCHMARK"
   mv jmh-result.json "results/jmh-result-${BENCHMARK}-${DATE}.json"
 done

@@ -25,8 +25,10 @@ import java.util.concurrent.TimeUnit;
 @Warmup(iterations = 2)
 @Measurement(iterations = 3)
 @Fork(value = 1, jvmArgsPrepend = {
+        "--enable-native-access=ALL-UNNAMED",
         "--add-opens", "java.base/sun.nio.ch=ALL-UNNAMED",
         "--add-opens", "java.base/jdk.internal.misc=ALL-UNNAMED",
+        "-XX:-RestrictContended", "-XX:ContendedPaddingWidth=64",
         "-Xmx8g", "-Xms8g"})
 public class ClientRTTBenchmark {
 
