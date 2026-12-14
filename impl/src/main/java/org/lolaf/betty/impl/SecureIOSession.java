@@ -26,7 +26,6 @@ import org.lolaf.betty.api.io.IOWorker;
 import org.lolaf.betty.api.settings.IOSettings;
 import org.lolaf.betty.api.settings.SSLSettings;
 import org.lolaf.betty.api.settings.ServerSSLSettings;
-import org.lolaf.betty.api.ss.SelectStrategy;
 import org.lolaf.betty.api.stats.IOStats;
 import org.lolaf.ringos.Deadline;
 
@@ -136,7 +135,7 @@ class SecureIOSession extends IOSessionImpl {
      * reachable by {@code stop} - and by the handshake deadline.
      */
     @Override
-    boolean start(Selector selector, SelectStrategy selectStrategy, Consumer<IOSession> sessionStoppedConsumer, Consumer<IOSession> tasksRingBufferFullConsumer,
+    boolean start(Selector selector, Runnable wakeupAction, Consumer<IOSession> sessionStoppedConsumer, Consumer<IOSession> tasksRingBufferFullConsumer,
                   Consumer<IOSession> writesRingBufferFullConsumer, Thread ioWorkerThread, IOWorker ioWorker) throws IOException {
         if (engineSetupFailure != null) {
             // the engine may lack a check the application asked for
@@ -146,7 +145,7 @@ class SecureIOSession extends IOSessionImpl {
         // before anything can fail: stop() does nothing to a session that was never marked started, and from here on
         // there is a socket registered with a selector that has to be closed however the handshake turns out
         getStarted().set(true);
-        prepareForIO(selector, selectStrategy, sessionStoppedConsumer, tasksRingBufferFullConsumer,
+        prepareForIO(selector, wakeupAction, sessionStoppedConsumer, tasksRingBufferFullConsumer,
                 writesRingBufferFullConsumer, ioWorkerThread, ioWorker);
         handshake = new SSLHandshake(getSocket(), sslEngine);
         handshakeDeadlineInNanos = handshakeTimeout.isZero() ? 0L : System.nanoTime() + handshakeTimeout.toNanos();
