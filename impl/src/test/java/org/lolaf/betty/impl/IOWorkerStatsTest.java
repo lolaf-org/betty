@@ -88,6 +88,29 @@ class IOWorkerStatsTest extends AbstractTest {
     }
 
     @Test
+    void enablingStatisticsBeforeTheFirstStartDoesNothing() {
+        server = serverBuilderWith(MinRegisteredSessionLoadBalancer.getInstance(), false).newInstance();
+
+        server.enableIOWorkerStats(true);
+        server.start();
+
+        assertNoMoreCollections();
+        assertThat(collections).hasValue(0);
+    }
+
+    @Test
+    void enablingStatisticsAfterAStopDoesNotReportTheStoppedWorkers() {
+        server = serverBuilderWith(MinRegisteredSessionLoadBalancer.getInstance(), false).newInstance();
+        server.start();
+        server.stop(Deadline.immediate());
+
+        server.enableIOWorkerStats(true);
+
+        assertNoMoreCollections();
+        assertThat(collections).hasValue(0);
+    }
+
+    @Test
     void disablingStatisticsKeepsMeasuringTheLoadForTheBalancer() {
         connectWith(MinIOThreadLoadSessionLoadBalancer.getInstance(), true);
         await().untilAtomic(collections, greaterThan(2));
