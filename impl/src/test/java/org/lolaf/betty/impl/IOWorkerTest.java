@@ -33,6 +33,7 @@ import org.lolaf.ringos.idling.*;
 
 import javax.net.ssl.SSLHandshakeException;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.StandardSocketOptions;
 import java.nio.ByteBuffer;
@@ -778,6 +779,62 @@ class IOWorkerTest {
         assertThat(disconnected.await(10, TimeUnit.SECONDS)).isTrue();
         assertThat(failedHandshakes).hasValue(1);
         assertThat(worker.getRegisteredSessions()).isEmpty();
+    }
+
+    @Test
+    void handshakesStartedWhenOthersTimeOutTimeOutToo() throws Exception {
+        startWorker("tls-reconnecting-worker");
+        int reconnections = 3;
+        AtomicInteger attempts = new AtomicInteger();
+        List<IOSession> timedOut = new CopyOnWriteArrayList<>();
+        IOEventsListener listener = new CountingListener() {
+            @Override
+            public void onFailedSSLHandshake(IOSession session, SSLHandshakeException e) {
+                timedOut.add(session);
+                if (attempts.getAndIncrement() < reconnections) {
+                    registerWithASilentPeer(this, Duration.ofMillis(100));
+                }
+            }
+        };
+
+        registerWithASilentPeer(listener, Duration.ofMillis(100));
+        registerWithASilentPeer(listener, Duration.ofMillis(100));
+
+        await().until(() -> timedOut.size() == 2 + reconnections && worker.getRegisteredSessionsCount() == 0);
+        assertThat(timedOut).as("each is reported once").doesNotHaveDuplicates();
+    }
+
+    @Test
+    void aHandshakeStoppedBeforeItsDeadlineIsNotReportedAsTimedOut() throws Exception {
+        startWorker("tls-stopped-worker");
+        List<IOSession> timedOut = new CopyOnWriteArrayList<>();
+        IOEventsListener listener = new CountingListener() {
+            @Override
+            public void onFailedSSLHandshake(IOSession session, SSLHandshakeException e) {
+                timedOut.add(session);
+            }
+        };
+        registerWithASilentPeer(listener, Duration.ofMillis(500));
+        await().until(() -> worker.getRegisteredSessionsCount() == 1);
+        IOSession stopped = worker.getRegisteredSessions().get(0);
+        registerWithASilentPeer(listener, Duration.ofMillis(800));
+
+        stopped.stop(Deadline.immediate());
+
+        await().until(() -> !timedOut.isEmpty());
+        assertThat(timedOut).doesNotContain(stopped);
+    }
+
+    private void registerWithASilentPeer(IOEventsListener listener, Duration handshakeTimeout) {
+        try {
+            SocketChannel socket = SocketChannel.open(peerListener.getLocalAddress());
+            otherChannels.add(socket);
+            worker.register(true, socket, clientBuilder(listener).toBuilder()
+                    .SSLSettings(SSLSettings.builder().sslContext(AbstractTest.getClientSSLContext()).handshakeTimeout(handshakeTimeout).build())
+                    .build());
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     @Test

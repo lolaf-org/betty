@@ -61,6 +61,8 @@ class IOWorkerImpl implements IOWorker {
     @Getter
     private final String group;
     private final Set<IOSessionImpl> registeredSessions;
+    // IO thread only: a session stopped by another thread leaves it on the next cycle
+    private final List<SecureIOSession> handshakingSessions;
     private final SelectStrategy selectStrategy;
     private final IOWorkersGroupSettings ioWorkersGroupSettings;
     private final Consumer<SelectionKey> selectKeyConsumer;
@@ -83,7 +85,6 @@ class IOWorkerImpl implements IOWorker {
     private long acceptCpuTimeInNanos;
     private long connectCpuTimeInNanos;
     private int selectedKeysCounter;
-    private int pendingHandshakesCount;
     private volatile boolean enabledStatistics;
     private volatile boolean hasPendingCommands;
     private boolean commandsClosed;
@@ -98,6 +99,7 @@ class IOWorkerImpl implements IOWorker {
                  int commandsPerCycle) {
         this.commandsPerCycle = commandsPerCycle;
         this.registeredSessions = Collections.synchronizedSet(new HashSet<>());
+        this.handshakingSessions = new ArrayList<>();
         this.name = "IO-worker-" + name;
         this.group = threadGroup.getName();
         this.running = new AtomicBoolean(false);
@@ -454,10 +456,8 @@ class IOWorkerImpl implements IOWorker {
             if (trackReceiveTime) {
                 localReceiveTime = RECEIVE_TIME_NOT_TAKEN;
             }
-            if (pendingHandshakesCount > 0) {
-                // a peer that connects and then says nothing produces no readiness events, so a handshake left
-                // outstanding is only ever noticed by looking. Gated on the count so that a worker carrying no
-                // handshake - which is every worker, almost all of the time - pays one field read for it.
+            if (!handshakingSessions.isEmpty()) {
+                // a peer that connects and then says nothing produces no readiness events: only looking finds it
                 expireTimedOutHandshakes();
             }
         }
@@ -658,35 +658,22 @@ class IOWorkerImpl implements IOWorker {
         }
     }
 
-    /**
-     * Closes any secure session whose handshake has run out of time. Kept off the run loop's normal path by
-     * {@link #pendingHandshakesCount}, and iterating under the monitor as every other traversal of
-     * {@link #registeredSessions} does - it is a synchronized set, which makes single operations atomic and leaves
-     * iteration to the caller.
-     */
     private void expireTimedOutHandshakes() {
         long nowInNanos = System.nanoTime();
-        List<SecureIOSession> handshaking = null;
-        synchronized (registeredSessions) {
-            for (IOSessionImpl session : registeredSessions) {
-                if (session instanceof SecureIOSession && ((SecureIOSession) session).isHandshaking()) {
-                    if (handshaking == null) {
-                        handshaking = new ArrayList<>();
-                    }
-                    handshaking.add((SecureIOSession) session);
-                }
+        // backwards: a listener told of a timeout may open a connection, which adds its session at the end
+        for (int i = handshakingSessions.size() - 1; i >= 0; i--) {
+            SecureIOSession session = handshakingSessions.get(i);
+            if (session.isHandshaking() && session.isStarted()) {
+                session.expireHandshakeIfTimedOut(nowInNanos);
+            } else {
+                handshakingSessions.remove(i);
             }
-        }
-        // outside the monitor: expiring one closes it, which removes it from registeredSessions
-        pendingHandshakesCount = handshaking == null ? 0 : handshaking.size();
-        if (handshaking != null) {
-            handshaking.forEach(session -> session.expireHandshakeIfTimedOut(nowInNanos));
         }
     }
 
     private void watchHandshake(IOSessionImpl session) {
         if (session instanceof SecureIOSession && ((SecureIOSession) session).isHandshaking()) {
-            pendingHandshakesCount++;
+            handshakingSessions.add((SecureIOSession) session);
         }
     }
 
@@ -836,6 +823,7 @@ class IOWorkerImpl implements IOWorker {
             // Flush cancelled key from this selector before the channel is re-registered elsewhere.
             selector.selectNow();
             registeredSessions.remove(session);
+            handshakingSessions.remove(session);
             computeTrackReceiveTime();
             if (!target.submitAttachment(session, IOWorkerImpl.this, migration)) {
                 attach(session);
