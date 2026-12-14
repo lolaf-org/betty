@@ -15,7 +15,7 @@ matching `[x.y.z]:` link definition at the foot of the file.
 
 ### Added
 
-- **`BusyPollSelectStrategy`, experimental, for the lowest latency over a real network.** The IO thread fetches packets from
+- **`BusyPollSelectStrategy`, for the lowest latency over a real network.** The IO thread fetches packets from
   the network card instead of waiting for its interrupt, and holds a core under traffic. Use it with `NapIdLoadBalancer`.
   It needs Linux 6.9 and `--add-opens java.base/sun.nio.ch=ALL-UNNAMED`; without them it logs a warning and waits normally.
 - **`NapIdLoadBalancer.getPinningInstance()` pins each IO thread to the CPU that takes its RX queue's interrupts.** It needs

@@ -14,7 +14,7 @@ Betty is a small library on top of Java NIO. It runs in your process, on Java 11
 
 - **8.7 µs round trip over loopback** with a busy spinning thread, level with a selector loop written by hand on the JDK
 - **Less than a tenth of a byte allocated per round trip**, where Netty allocates 430 bytes
-- **25 % more messages over a real network than with busy spinning**, with Linux kernel busy polling (experimental)
+- **25 % more messages over a real network than with busy spinning**, with Linux kernel busy polling
 
 See [Performance](docs/performance.md) for the full measurements, the machines and what the figures do not show.
 

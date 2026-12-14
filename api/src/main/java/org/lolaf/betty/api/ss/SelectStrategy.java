@@ -25,7 +25,7 @@ import java.util.function.Consumer;
  * <p>
  * A strategy that blocks gives the core back and pays a wakeup to get it; one that polls keeps the core hot and
  * sees readiness immediately. {@link WakeupSelectStrategy} is the first, {@link IdleStrategySelectStrategy} the
- * second, and the two are not otherwise different.
+ * second, and {@link BusyPollSelectStrategy} polls the network card first, then blocks.
  */
 public interface SelectStrategy {
 

@@ -21,18 +21,24 @@ import org.lolaf.ringos.clib.CLibraryApi;
 
 import java.lang.reflect.Field;
 import java.nio.channels.Selector;
+import java.nio.channels.spi.SelectorProvider;
 import java.time.Duration;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Blocks on the selector like {@link WakeupSelectStrategy}, but has the kernel poll the network card for a while
- * before the thread sleeps, instead of waiting for the card's interrupt. Experimental.
+ * Blocks on the selector like {@link WakeupSelectStrategy}, but before sleeping the IO thread polls the network card
+ * itself, inside the kernel, instead of waiting for the card's interrupt.
+ * <p>
+ * Each select polls until a socket is ready, another thread wakes the selector, or the busy poll time passes. After that
+ * silence the thread sleeps, waking every 10 ms for betty's periodic checks, until an interrupt brings the next packet.
  * <p>
  * Under traffic it holds a core, as busy spinning does. A worker polls one RX queue at a time, so it suits
  * {@link org.lolaf.betty.api.lb.NapIdLoadBalancer}, which gives each worker the sessions of one queue.
  * <p>
- * Needs Linux 6.9 and {@code --add-opens java.base/sun.nio.ch=ALL-UNNAMED}. Without them it logs a warning and behaves
- * as {@link WakeupSelectStrategy}.
+ * Needs Linux 6.9, the JDK's epoll selector, which is the default there, and
+ * {@code --add-opens java.base/sun.nio.ch=ALL-UNNAMED}. Without them it logs a warning and behaves as
+ * {@link WakeupSelectStrategy}.
  */
 @Slf4j
 public class BusyPollSelectStrategy extends WakeupSelectStrategy {
@@ -42,6 +48,7 @@ public class BusyPollSelectStrategy extends WakeupSelectStrategy {
      */
     public static final Duration DEFAULT_BUSY_POLL_TIME = Duration.ofMillis(50);
 
+    private static final String EPOLL_SELECTOR_PROVIDER = "sun.nio.ch.EPollSelectorProvider";
     private static final int SELECT_TIMEOUT_MILLIS = 10;
     private static final Duration SHORTEST_BUSY_POLL_TIME = Duration.ofNanos(1_000);
     private static final Duration LONGEST_BUSY_POLL_TIME = Duration.ofNanos(Integer.MAX_VALUE * 1_000L);
@@ -80,6 +87,32 @@ public class BusyPollSelectStrategy extends WakeupSelectStrategy {
         this.warned = new AtomicBoolean();
     }
 
+    private static int epollFdOf(Selector selector) throws NoSuchFieldException, IllegalAccessException {
+        Field epollFd = selector.getClass().getDeclaredField("epfd");
+        epollFd.setAccessible(true);
+        return epollFd.getInt(selector);
+    }
+
+    private static String whyNotEpoll(SelectorProvider provider) {
+        String providerName = provider.getClass().getName();
+        if (!System.getProperty("os.name").toLowerCase(Locale.ROOT).startsWith("linux")) {
+            return "it needs Linux, and this is " + System.getProperty("os.name");
+        }
+        if (providerName.equals(EPOLL_SELECTOR_PROVIDER)) {
+            return "the epoll selector of this JDK is not one betty knows how to configure";
+        }
+        String wrongProvider = "it needs the JDK's epoll selector, but the selector provider is " + providerName + ", ";
+        if (provider == SelectorProvider.provider()) {
+            return wrongProvider + "start the JVM with -Djava.nio.channels.spi.SelectorProvider=" + EPOLL_SELECTOR_PROVIDER;
+        }
+        return wrongProvider + "remove selectorProvider from the IOWorkersGroupSettings";
+    }
+
+    private static String openedTo() {
+        Module module = BusyPollSelectStrategy.class.getModule();
+        return module.isNamed() ? module.getName() : "ALL-UNNAMED";
+    }
+
     @Override
     public Runnable wakeupAction(Selector selector) {
         enableBusyPoll(selector);
@@ -91,7 +124,7 @@ public class BusyPollSelectStrategy extends WakeupSelectStrategy {
         try {
             epollFd = epollFdOf(selector);
         } catch (NoSuchFieldException e) {
-            warnOnce("the selector " + selector.getClass().getName() + " does not use epoll, which only Linux has");
+            warnOnce(whyNotEpoll(selector.provider()));
             return;
         } catch (IllegalAccessException | RuntimeException e) {
             warnOnce("the JVM does not give access to its selector, start it with --add-opens java.base/sun.nio.ch="
@@ -106,17 +139,6 @@ public class BusyPollSelectStrategy extends WakeupSelectStrategy {
         } else if (cLibrary.getEpollBusyPoll(epollFd).isZero()) {
             warnOnce("the C library could not be called, see the warning logged when it was loaded");
         }
-    }
-
-    private static int epollFdOf(Selector selector) throws NoSuchFieldException, IllegalAccessException {
-        Field epollFd = selector.getClass().getDeclaredField("epfd");
-        epollFd.setAccessible(true);
-        return epollFd.getInt(selector);
-    }
-
-    private static String openedTo() {
-        Module module = BusyPollSelectStrategy.class.getModule();
-        return module.isNamed() ? module.getName() : "ALL-UNNAMED";
     }
 
     private void warnOnce(String reason) {
