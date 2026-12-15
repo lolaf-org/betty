@@ -112,6 +112,9 @@ class IOSessionImpl implements IOSession {
     private Object attachment;
     private IOWriter ioWriter;
     private Runnable wakeupSelectorIfNeeded;
+    // the worker taking it, from its detachment to its attachment; read only by the worker it leaves
+    @Setter(AccessLevel.PACKAGE)
+    private IOWorkerImpl movingTo;
     private CpuTimeStats cpuTimeStats;
     private volatile boolean processingReadOperation;
     private boolean disconnectionAfterRead;
@@ -327,8 +330,16 @@ class IOSessionImpl implements IOSession {
         }
     }
 
+    /**
+     * @return false when the session is not moving, or the worker taking it is stopping
+     */
+    boolean submitDisconnectionToNextWorker(CountDownLatch disconnection) {
+        return movingTo != null && movingTo.submitDisconnection(this, disconnection);
+    }
+
     void attachToIOWorker(IOWorkerImpl ioWorker) throws IOException {
         this.ownerWorker = ioWorker;
+        this.movingTo = null;
         this.ioWorkerThread = ioWorker.getIoWorkerThread();
         this.wakeupSelectorIfNeeded = ioWorker.getSelectorWakeupIfNeeded();
         this.selectionKey = socket.register(ioWorker.getSelector(), 0, this);

@@ -66,6 +66,8 @@ matching `[x.y.z]:` link definition at the foot of the file.
 - **The message given to the callback of a failed send, or to `onWriteFailure`, was not always flipped**: when the session's
   queue was full, or when a stop abandoned a message still in the queue, its bytes were before its position instead of after.
   It is now always flipped, and its position says how much of it was written.
+- **Stopping a session while rebalancing moved it could stall the IO thread it was leaving**, with all its other sessions,
+  when the session had a full queue: until the next IO thread took the session, or for good if that one was waiting on it.
 - **A session stopped while rebalancing moved it could stay in memory** and go on counting as a session of its IO thread.
 - **A session could go silent, its connection left open**, when several sessions left the same IO thread at the same moment.
 - **`IOStats.onSocketRead` and `onSocketWrite` received zero as start time**, unless `IOWorkerStats` were on.

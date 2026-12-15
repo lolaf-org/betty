@@ -1287,6 +1287,35 @@ class IOWorkerTest {
         assertThat(ran.await(10, TimeUnit.SECONDS)).isTrue();
     }
 
+    @Test
+    void aStopWhileASessionWithAFullQueueMovesDoesNotHoldTheWorkerItLeaves() throws Exception {
+        startWorker("full-move-source");
+        IOWorkerImpl target = startOtherWorker("full-move-target");
+        IOSession session = registerSession(new CountingListener());
+        IOSession staying = registerOtherSession(worker, new CountingListener());
+        CountDownLatch release = new CountDownLatch(1);
+        holdIOThread(registerOtherSession(target, new CountingListener()), release);
+        worker.migrateIOSession(session, target);
+        await().until(() -> !worker.getRegisteredSessions().contains(session));
+        for (int i = 0; i < IOSettings.builder().build().getTasksRingBufferSize(); i++) {
+            session.send(new byte[3]);
+        }
+        startDaemon(() -> session.stop(Deadline.immediate()));
+        await().pollDelay(Duration.ofMillis(300)).until(() -> !session.isStarted());
+
+        CountDownLatch ran = new CountDownLatch(1);
+        boolean servedWhileMoving;
+        try {
+            staying.processTask(ran::countDown);
+            servedWhileMoving = ran.await(2, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+        }
+
+        assertThat(servedWhileMoving).as("the worker the session leaves still serves its other sessions").isTrue();
+        await().until(() -> session.whenDisconnected().toCompletableFuture().isDone());
+    }
+
     private IOSession pausedSessionMovingToABusyWorker(IOEventsListener listener, CountDownLatch release) throws Exception {
         startWorker("paused-move-source");
         IOWorkerImpl target = startOtherWorker("paused-move-target");

@@ -817,6 +817,7 @@ class IOWorkerImpl implements IOWorker {
             registeredSessions.remove(session);
             handshakingSessions.remove(session);
             computeTrackReceiveTime();
+            session.setMovingTo(target);
             if (!target.submitAttachment(session, IOWorkerImpl.this, migration)) {
                 attach(session);
                 migration.completeExceptionally(target.stoppedException());
@@ -869,10 +870,9 @@ class IOWorkerImpl implements IOWorker {
 
         @Override
         public void run() {
-            if (registeredSessions.contains(session)) {
+            if (session.isOnSelector(selector)) {
                 session.flushThenDisconnect(done);
-            } else {
-                // migrating: only the session's own queue follows it to its next worker
+            } else if (!session.submitDisconnectionToNextWorker(done)) {
                 session.queueDisconnection(done);
             }
         }
