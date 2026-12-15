@@ -25,6 +25,9 @@ matching `[x.y.z]:` link definition at the foot of the file.
 - **`NapIdLoadBalancer` warns when a group has more IO threads than its network cards have RX queues**: the extra threads
   stay without sessions.
 - **The documentation has its own site, <https://betty.lolaf.org/>.**
+- **A warning is logged when an IO thread has waited more than a second to send to a session of another IO thread.** Two
+  IO threads doing so for each other's sessions, as a proxy can, wait for ever. The new "Forwarding between sessions" section
+  of the threading model page shows how to avoid it.
 
 ### Changed
 

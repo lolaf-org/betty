@@ -96,6 +96,7 @@ class IOSessionImpl implements IOSession {
     private volatile ConnectionState connectionState;
     @Getter(AccessLevel.PACKAGE)
     private boolean insideWriteCycle;
+    @Getter(AccessLevel.PACKAGE)
     private Thread ioWorkerThread;
     @Getter(AccessLevel.PACKAGE)
     private IOStats activeIOStats;
@@ -251,7 +252,7 @@ class IOSessionImpl implements IOSession {
             return;
         }
         // two IO threads each waiting for the other to pause or resume one of its sessions would never wake up
-        if (IOWorkerImpl.isIOWorkerThread()) {
+        if (IOThreadContext.isIOThread()) {
             return;
         }
         try {
@@ -421,7 +422,7 @@ class IOSessionImpl implements IOSession {
             queueDisconnection(disconnection);
         }
         // two IO threads each waiting for the other to disconnect one of its sessions would never wake up
-        if (IOWorkerImpl.isIOWorkerThread()) {
+        if (IOThreadContext.isIOThread()) {
             return;
         }
         Duration wait = stopDeadline.getRemainingTime();

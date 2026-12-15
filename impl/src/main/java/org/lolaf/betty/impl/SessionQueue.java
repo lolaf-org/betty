@@ -95,11 +95,13 @@ final class SessionQueue {
             public void reset() {
                 idleStrategy.reset();
                 onQueueFull.run();
+                IOThreadContext.onQueueWaitStart();
             }
 
             @Override
             public boolean awaitRetry() {
                 idleStrategy.idle();
+                IOThreadContext.onQueueWaitRetry(session);
                 return session.hasIOThreadLeft();
             }
         };

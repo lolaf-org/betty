@@ -53,7 +53,6 @@ class IOWorkerImpl implements IOWorker {
 
     private static final long RECEIVE_TIME_NOT_TAKEN = 0L;
     private static final int COMMANDS_PER_CYCLE = Integer.getInteger("IOWorker.commands.per.cycle", 16);
-    private static final ThreadLocal<Boolean> IO_WORKER_THREAD = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private final AtomicBoolean running;
     @Getter
     private final String name;
@@ -119,10 +118,6 @@ class IOWorkerImpl implements IOWorker {
         ioWorkerThread.setName(this.name);
         ioWorkerThread.setDaemon(true);
         ioWorkerThread.setUncaughtExceptionHandler((t, e) -> log.error("CRITICAL: uncaught exception in IO Thread {}", t.getName(), e));
-    }
-
-    static boolean isIOWorkerThread() {
-        return IO_WORKER_THREAD.get();
     }
 
     private static void noWakeup() {
@@ -388,7 +383,7 @@ class IOWorkerImpl implements IOWorker {
     }
 
     private void runLoop() {
-        IO_WORKER_THREAD.set(Boolean.TRUE);
+        IOThreadContext.attachToCurrentThread();
         try {
             selectUntilStopped();
         } finally {
