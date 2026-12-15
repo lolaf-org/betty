@@ -135,7 +135,7 @@ final class ActiveIOWriter implements IOWriter {
             }
             int enqueuedBytes = writeWatermark.onEnqueued(message);
             if (!afterOffer(offerOrDrainAndRetry(translateSendWithCallback, message, messageSentCallback, messageSendingContext, ioBufferPoolByteBuffer), enqueuedBytes)) {
-                callbacks.onFailed(writeRingFull(), null, messageSentCallback, messageSendingContext, message);
+                callbacks.onFailed(writeRingFull(), null, messageSentCallback, messageSendingContext, message.flip());
                 returnIfPooled(message, ioBufferPoolByteBuffer);
             }
             return;

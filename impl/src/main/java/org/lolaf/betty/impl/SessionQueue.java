@@ -378,6 +378,9 @@ final class SessionQueue {
             if (request.isTask()) {
                 request.taskCallback.accept(request.task, new EOFException("Cancelled task " + request.task.getClass().getName() + " on IOSession " + session.getId() + " due to disconnection"));
             } else {
+                if (request.byteBuffer != null) {
+                    request.byteBuffer.flip();
+                }
                 reportCancelled(request);
             }
         });

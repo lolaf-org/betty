@@ -63,6 +63,9 @@ matching `[x.y.z]:` link definition at the foot of the file.
   the other at once, as a proxy does when many of its connections drop.
 - **A borrowed buffer that an IO thread could not send, because the session's queue was full, never went back to the pool.**
   The pool ran short over time, and betty allocated new buffers instead.
+- **The message given to the callback of a failed send, or to `onWriteFailure`, was not always flipped**: when the session's
+  queue was full, or when a stop abandoned a message still in the queue, its bytes were before its position instead of after.
+  It is now always flipped, and its position says how much of it was written.
 - **A session stopped while rebalancing moved it could stay in memory** and go on counting as a session of its IO thread.
 - **A session could go silent, its connection left open**, when several sessions left the same IO thread at the same moment.
 - **`IOStats.onSocketRead` and `onSocketWrite` received zero as start time**, unless `IOWorkerStats` were on.

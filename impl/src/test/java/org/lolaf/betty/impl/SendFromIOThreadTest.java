@@ -15,6 +15,7 @@
  */
 package org.lolaf.betty.impl;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.lolaf.betty.api.io.IOBufferPool;
@@ -26,6 +27,7 @@ import org.lolaf.ringos.Deadline;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -45,11 +47,13 @@ class SendFromIOThreadTest extends AbstractTest {
     private final AtomicInteger sent;
     private final AtomicInteger failed;
     private final List<Boolean> watermarkEvents;
+    private final List<String> failedMessages;
 
     SendFromIOThreadTest() {
         this.sent = new AtomicInteger();
         this.failed = new AtomicInteger();
         this.watermarkEvents = new ArrayList<>();
+        this.failedMessages = new CopyOnWriteArrayList<>();
     }
 
     @ParameterizedTest
@@ -126,6 +130,46 @@ class SendFromIOThreadTest extends AbstractTest {
         runOnIOThread(() -> assertThat(pool.getFreeBufferCount()).isEqualTo(freeBuffers.get()));
     }
 
+    @ParameterizedTest
+    @EnumSource(names = {"BUFFER", "CALLBACK"})
+    void aMessageRefusedByAFullQueueIsGivenBackFlipped(Send send) throws Exception {
+        connect(false);
+        clientIOsession.pause(Deadline.immediate());
+
+        runOnIOThread(() -> {
+            for (int i = 0; i <= QUEUE_SIZE; i++) {
+                send.message(this);
+            }
+        });
+
+        assertThat(failedMessages).containsExactly(flipped());
+    }
+
+    @Test
+    void messagesAbandonedByAStopAreGivenBackFlipped() {
+        int size = 16 * 1024 * 1024;
+        connect(false);
+        serverClientIOsession.pause(Deadline.immediate());
+
+        for (int i = 0; i < 3; i++) {
+            clientIOsession.send(ByteBuffer.allocate(size).position(size), null,
+                    (message, error, context) -> onFailedMessage(message), false);
+        }
+        clientIOsession.stop(Deadline.immediate()).toCompletableFuture().join();
+
+        assertThat(failedMessages).as("not one of them has gone out whole").hasSize(3)
+                .allMatch(state -> state.endsWith("limit " + size))
+                .contains("position 0, limit " + size);
+    }
+
+    private static String flipped() {
+        return "position 0, limit " + MESSAGE_SIZE;
+    }
+
+    private void onFailedMessage(ByteBuffer message) {
+        failedMessages.add("position " + message.position() + ", limit " + message.limit());
+    }
+
     private AtomicInteger connect(boolean orderedWrites) {
         int queuedBytes = QUEUE_SIZE * MESSAGE_SIZE;
         setupTestEnvAndWaitForConnections(getTestClientBuilder().toBuilder()
@@ -166,7 +210,12 @@ class SendFromIOThreadTest extends AbstractTest {
         CALLBACK {
             @Override
             void message(SendFromIOThreadTest test) {
-                test.clientIOsession.send(test.newMessage(), null, (message, error, context) -> test.onAnswer(error), true);
+                test.clientIOsession.send(test.newMessage(), null, (message, error, context) -> {
+                    if (error != null) {
+                        test.onFailedMessage(message);
+                    }
+                    test.onAnswer(error);
+                }, true);
             }
         },
         FUTURE {
@@ -213,6 +262,7 @@ class SendFromIOThreadTest extends AbstractTest {
 
         @Override
         public void onWriteFailure(IOSession session, ByteBuffer message) {
+            onFailedMessage(message);
             onAnswer(new IllegalStateException("refused"));
         }
 
