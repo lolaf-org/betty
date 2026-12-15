@@ -20,7 +20,6 @@ import com.github.valfirst.slf4jtest.TestLogger;
 import com.github.valfirst.slf4jtest.TestLoggerFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Isolated;
 import org.lolaf.ringos.clib.CLibrary;
 import org.mockito.InOrder;
 import org.slf4j.event.Level;
@@ -35,7 +34,6 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-@Isolated("a warning is missed while another class is still starting SLF4J")
 class IOThreadPinningTest {
 
     private final TestLogger logger = TestLoggerFactory.getTestLogger(IOThreadPinning.class);

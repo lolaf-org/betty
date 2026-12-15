@@ -20,7 +20,6 @@ import com.github.valfirst.slf4jtest.TestLogger;
 import com.github.valfirst.slf4jtest.TestLoggerFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Isolated;
 import org.lolaf.betty.api.io.IOWorker;
 
 import java.io.IOException;
@@ -38,7 +37,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-@Isolated("a warning is missed while another class is still starting SLF4J")
 class IdleIOWorkersCheckTest {
 
     private static final String FIRST_ADDRESS = "192.0.2.1";

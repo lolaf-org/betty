@@ -23,7 +23,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
-import org.junit.jupiter.api.parallel.Isolated;
 import org.lolaf.ringos.clib.CLibrary;
 import org.lolaf.ringos.clib.CLibraryApi;
 import org.mockito.MockedStatic;
@@ -46,7 +45,6 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
 @EnabledOnOs(OS.LINUX)
-@Isolated("a warning is missed while another class is still starting SLF4J")
 class BusyPollSelectStrategyTest {
 
     private static final Duration BUSY_POLL_TIME = Duration.ofMillis(20);

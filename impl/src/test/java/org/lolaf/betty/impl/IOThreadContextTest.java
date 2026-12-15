@@ -22,7 +22,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.parallel.Isolated;
 import org.lolaf.betty.api.ClientBuilder;
 import org.lolaf.betty.api.io.IOSession;
 import org.lolaf.betty.api.settings.IOSettings;
@@ -39,13 +38,13 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
-@Isolated("a warning is missed while another class is still starting SLF4J")
 class IOThreadContextTest {
 
     private static final int QUEUE_SIZE = 4;
@@ -82,7 +81,7 @@ class IOThreadContextTest {
     @Test
     void anIOThreadWaitingLongForAnotherOneIsWarnedOfOnce() throws Exception {
         IOSession sender = startSession("sender");
-        IOSession receiver = startSession("receiver");
+        IOSession receiver = startSession("wait-warning-receiver");
         String receiverThread = holdIOThread(receiver);
         AtomicReference<String> senderThread = new AtomicReference<>();
         CountDownLatch sent = new CountDownLatch(2);
@@ -98,19 +97,21 @@ class IOThreadContextTest {
         }, "application");
         applicationThread.start();
 
-        await().atMost(Duration.ofSeconds(5)).until(() -> !warnings().isEmpty());
+        await().atMost(Duration.ofSeconds(5)).until(() -> !warningsAbout(receiver).isEmpty());
         TimeUnit.SECONDS.sleep(1);
         releaseReceiver.countDown();
 
         assertThat(sent.await(10, TimeUnit.SECONDS)).isTrue();
-        assertThat(warnings()).singleElement().satisfies(warning -> {
+        assertThat(warningsAbout(receiver)).singleElement().satisfies(warning -> {
             assertThat(warning.getThreadName()).isEqualTo(senderThread.get());
             assertThat(warning.getFormattedMessage()).contains(receiver.getId(), receiverThread, "forwarding-between-sessions");
         });
     }
 
-    private List<LoggingEvent> warnings() {
-        return logger.getAllLoggingEvents();
+    private List<LoggingEvent> warningsAbout(IOSession receiver) {
+        return logger.getAllLoggingEvents().stream()
+                .filter(event -> event.getFormattedMessage().contains(receiver.getId()))
+                .collect(Collectors.toList());
     }
 
     private static void sendMessages(IOSession session, int count) {
