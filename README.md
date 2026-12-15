@@ -4,6 +4,7 @@
 [![Maven Central](https://img.shields.io/maven-central/v/org.lolaf.betty/betty-api)](https://central.sonatype.com/artifact/org.lolaf.betty/betty-api)
 [![Quality gate status](https://sonarcloud.io/api/project_badges/measure?project=lolaf-org_betty&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=lolaf-org_betty)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE.txt)
+[![Documentation](https://img.shields.io/badge/docs-betty.lolaf.org-blue.svg)](https://betty.lolaf.org/)
 [![Javadoc](https://javadoc.io/badge2/org.lolaf.betty/betty-api/javadoc.svg)](https://javadoc.io/doc/org.lolaf.betty/betty-api)
 
 **TCP networking for low-latency Java**: clients and servers that allocate nothing per message and let you choose how their

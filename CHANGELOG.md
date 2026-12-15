@@ -11,84 +11,67 @@ matching `[x.y.z]:` link definition at the foot of the file.
 
 ## [Unreleased]
 
-## [0.9.7] - 2026-12-13
+## [0.9.7] - 2026-12-15
 
 ### Added
 
-- **`BusyPollSelectStrategy`, for the lowest latency over a real network.** The IO thread fetches packets from
-  the network card instead of waiting for its interrupt, and holds a core under traffic. Use it with `NapIdLoadBalancer`.
-  It needs Linux 6.9 and `--add-opens java.base/sun.nio.ch=ALL-UNNAMED`; without them it logs a warning and waits normally.
-- **`NapIdLoadBalancer.getPinningInstance()` pins each IO thread to the CPU that takes its RX queue's interrupts.** It needs
-  Linux 6.8 and `ioWorkersRebalanceInterval`. Keep `getInstance()`, which does not pin, with `BusyPollSelectStrategy`.
-- **Your own load balancer can pin IO threads**, with `IOWorkerLoadBalancer.pinsIOWorkers` and `selectCpus`. Existing ones
-  need no change.
-- **`NapIdLoadBalancer` warns when a group has more IO threads than its network cards have RX queues**: the extra threads
-  stay without sessions.
-- **The documentation has its own site, <https://betty.lolaf.org/>.**
-- **A warning is logged when an IO thread has waited more than a second to send to a session of another IO thread.** Two
-  IO threads doing so for each other's sessions, as a proxy can, wait for ever. The new "Forwarding between sessions" section
-  of the threading model page shows how to avoid it.
+- **`BusyPollSelectStrategy`, for the lowest latency over a real network**: the IO thread fetches packets from the network
+  card instead of waiting for its interrupt, and holds a core under traffic. Use it with `NapIdLoadBalancer`. It needs Linux
+  6.9 and `--add-opens java.base/sun.nio.ch=ALL-UNNAMED`; without them it logs a warning and waits normally.
+- **Load balancers can pin IO threads to CPUs.** `NapIdLoadBalancer.getPinningInstance()` pins each one to the CPU that takes
+  its RX queue's interrupts; it needs Linux 6.8 and `ioWorkersRebalanceInterval`. Your own balancer can do it with
+  `pinsIOWorkers` and `selectCpus`.
+- **A warning when an IO thread waits more than a second to send to a session of another IO thread.** Two of them waiting on
+  each other, as in a proxy, never recover: "Forwarding between sessions" in the threading model page shows how to avoid it.
+- **A warning when `NapIdLoadBalancer` has more IO threads than the network cards have RX queues**: the extra ones get no
+  session.
+- **A documentation site: <https://betty.lolaf.org/>.**
 
 ### Changed
 
-- **A TLS client that connects by IP address and checks the server's host name now checks the certificate against that
-  address**, not against the name DNS has for it. Connect by name if the certificate only has a name.
-- **The `-XX:AutoBoxCacheMax` message is now logged at info level instead of warning, and suggests a much smaller value**,
-  based on the descriptors the process has open. The former one could waste megabytes of heap.
+- **A TLS client that connects by IP address and checks the host name now checks the certificate against that address**, not
+  against its DNS name. Connect by name if the certificate only has a name.
+- **`IOEventsListener.onTask` is now called**, for every task given to `IOSession.processTask`; it never was before. If you
+  override it, check that it runs the task and calls its callback.
+- **`pause` with an immediate deadline no longer sends the messages still queued**: they wait for `resume`. Give it a deadline
+  to send them first.
+- **The message given to a failed send's callback, or to `onWriteFailure`, is now always flipped**, and its position says how
+  much of it was written.
+- **The `-XX:AutoBoxCacheMax` message is logged at info level and suggests a much smaller value.** The former one could waste
+  megabytes of heap.
+
+### Security
+
+- **`ServerSSLSettings.needClientAuth(true)` had no effect**: clients without a certificate were accepted. If you cannot
+  upgrade, call `engine.setNeedClientAuth(true)` in `engineSetupForSecureSession`.
+- **A session went on when `engineSetupForSecureSession` threw.** It is now refused, and `onFailedSSLHandshake` receives the
+  exception.
+- **A slow DNS server could freeze the sessions of a TLS server** each time a client connected.
+- **A silent peer could hold a TLS session for ever**, despite `handshakeTimeout`, when rebalancing moved it during its
+  handshake.
 
 ### Fixed
 
-- **Security: `ServerSSLSettings.needClientAuth(true)` had no effect**, and clients without a certificate were accepted. They
-  are now refused. If you cannot upgrade, call `engine.setNeedClientAuth(true)` in `engineSetupForSecureSession`.
-- **Security: a session went on when `engineSetupForSecureSession` threw**, without the rest of the setup. It is now refused,
-  and `onFailedSSLHandshake` receives the exception.
-- **Security: a slow DNS server could freeze the sessions of a TLS server** each time a client connected.
-- **Security: a silent peer could hold a TLS session for ever**, despite `handshakeTimeout`, when rebalancing moved the
-  session during its handshake.
-- **`NapIdLoadBalancer` left IO threads without sessions** when several groups used different network cards.
-- **`MinIOThreadLoadSessionLoadBalancer` underestimated the load** of TLS sessions, and of sessions whose statistics were
-  turned off. Turning `IOWorkerStats` off also stopped it from measuring anything.
-- **`MinIOThreadLoadSessionLoadBalancer` counted some writes twice**, when `onRead` sent more messages than the session's
-  queue holds.
-- **`IOWorkerStats` started a collection for each session instead of one per period**, and gave the thread's accept time,
-  connect time and selected keys to one of them only. `onStatsCollectionStart` and `onStatsCollectionEnd` are now called once per
-  period, around the thread's figures then those of each session. A thread without sessions, such as an acceptor, is reported too.
-- **`MinIOThreadLoadSessionLoadBalancer` ignored the time a thread spent accepting or connecting** while it had no session.
-- **`IOWorkerStats` were collected only once**, unless the group used `MinIOThreadLoadSessionLoadBalancer`. They also had no
-  read time for TLS sessions, and no time at all for a session whose `onConnected` turned them on.
-- **`enableIOWorkerStats` threw a `NullPointerException` on a client or server that was never started.** While stopped, it now
-  does nothing.
-- **An exception thrown by your `IOWorkerStats` stopped them for good**, and the load measurement with them. It is now logged.
-- **Two IO threads could freeze for good, with all their sessions**, when each stopped, moved or handed over many sessions of
-  the other at once, as a proxy does when many of its connections drop.
-- **A borrowed buffer that an IO thread could not send, because the session's queue was full, never went back to the pool.**
-  The pool ran short over time, and betty allocated new buffers instead.
-- **The message given to the callback of a failed send, or to `onWriteFailure`, was not always flipped**: when the session's
-  queue was full, or when a stop abandoned a message still in the queue, its bytes were before its position instead of after.
-  It is now always flipped, and its position says how much of it was written.
-- **Stopping a session while rebalancing moved it could stall the IO thread it was leaving**, with all its other sessions,
-  when the session had a full queue: until the next IO thread took the session, or for good if that one was waiting on it.
-- **A message sent while rebalancing moved the session could corrupt its stream**: the IO thread it was leaving still wrote
-  to it, at the same time as the one taking it. That IO thread could also freeze sending to the session before taking it.
-- **Threads waiting together for room in a session's full queue made each other spin again**, using more CPU than needed
-  while they waited.
-- **A session stopped while rebalancing moved it could stay in memory** and go on counting as a session of its IO thread.
-- **A session could go silent, its connection left open**, when several sessions left the same IO thread at the same moment.
-- **`IOStats.onSocketRead` and `onSocketWrite` received zero as start time**, unless `IOWorkerStats` were on.
-- **`IOEventsListener.onTask` was never called.** If you override it, check that it runs the task and calls its callback: it
-  now receives every task given to `IOSession.processTask`.
-- **A session stopped while its IO thread was stopping could stay open**, without `onDisconnected`, and `whenDisconnected`
-  never completed.
-- **`pause` and `resume` could block for ever**: on a disconnected session, when the session's queue was full, when the peer had
-  stopped reading, or when two IO threads did it to a session of each other at once. As a result, `pause` with an immediate deadline
-  no longer sends the messages still queued: they wait for `resume`. Give it a deadline to send them first.
-- **A paused session started again by itself** when rebalancing moved it to another IO thread.
-- **`send` could throw a `StackOverflowError`** while rebalancing moved the session to a busy IO thread.
-- **The low watermark event could never come** after the session's queue refused messages sent from the IO thread with a
-  `ByteBufferBuilder`.
+- **IO threads could freeze, with all their sessions**, when two of them stopped, moved or handed over many sessions of each
+  other at once, or when rebalancing moved a session whose queue was full.
+- **Rebalancing could break a session it moved**: corrupt its stream, restart it while paused, keep it in memory once stopped,
+  or make `send` throw a `StackOverflowError`.
+- **A session could go silent, its connection left open**, when several sessions left the same IO thread at once.
+- **A session stopped while its IO thread was stopping could stay open**, and `whenDisconnected` never completed.
+- **`pause` and `resume` could block for ever**, for example on a disconnected session or when the session's queue was full.
+- **When a session's queue was full**, a borrowed buffer could be lost to the pool, the low watermark event could never come, and
+  waiting threads used more CPU than needed.
 - **`onWriteFailure` received an empty buffer** for a `send(byte[])` on a stopped session.
-- **`SelectStrategy.wakeupAction` was called again for each new session**, instead of once per selector as documented.
+- **`MinIOThreadLoadSessionLoadBalancer` measured the load wrongly**: it missed part of the TLS, accept and connect time,
+  counted some writes twice, and measured nothing once `IOWorkerStats` were turned off.
+- **`NapIdLoadBalancer` left IO threads without sessions** when several groups used different network cards.
+- **`IOWorkerStats` were often collected only once, without the read time of TLS sessions, and stopped for good if your
+  implementation threw.** `onStatsCollectionStart` and `onStatsCollectionEnd` are now called once per period, not once per
+  session, and threads without sessions are reported too.
+- **`enableIOWorkerStats` threw a `NullPointerException`** on a client or server that was never started.
+- **`IOStats.onSocketRead` and `onSocketWrite` received zero as start time**, unless `IOWorkerStats` were on.
 - **`IOBufferPoolStats.onHitRatio` received `NaN`** when no buffer was asked for during a period. It is no longer called then.
+- **`SelectStrategy.wakeupAction` was called for each new session**, instead of once per selector.
 
 ## [0.9.6] - 2026-11-27
 
