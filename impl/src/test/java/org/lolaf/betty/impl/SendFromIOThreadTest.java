@@ -17,6 +17,7 @@ package org.lolaf.betty.impl;
 
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.lolaf.betty.api.io.IOBufferPool;
 import org.lolaf.betty.api.io.IOSession;
 import org.lolaf.betty.api.io.IOWriter;
 import org.lolaf.betty.api.settings.IOSettings;
@@ -103,6 +104,26 @@ class SendFromIOThreadTest extends AbstractTest {
         await().untilAtomic(received, equalTo(QUEUE_SIZE * MESSAGE_SIZE));
         await().untilAtomic(sent, equalTo(QUEUE_SIZE));
         assertThat(failed).hasValue(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource
+    void aMessageRefusedByAFullQueueGivesItsBufferBackToThePool(Send send) throws Exception {
+        connect(false);
+        IOBufferPool pool = ((IOSessionImpl) clientIOsession).getIoBufferPool();
+        AtomicInteger freeBuffers = new AtomicInteger();
+        clientIOsession.pause(Deadline.immediate());
+
+        runOnIOThread(() -> {
+            freeBuffers.set(pool.getFreeBufferCount());
+            for (int i = 0; i <= QUEUE_SIZE; i++) {
+                send.message(this);
+            }
+        });
+        clientIOsession.resume();
+        await().untilAtomic(sent, equalTo(QUEUE_SIZE));
+
+        runOnIOThread(() -> assertThat(pool.getFreeBufferCount()).isEqualTo(freeBuffers.get()));
     }
 
     private AtomicInteger connect(boolean orderedWrites) {
