@@ -10,17 +10,13 @@ on your own hardware before relying on them: [how to run them](../benchmarks/REA
 
 ## Against other libraries
 
-JMH, run of 2026-09-12: JDK 21, one fork, one thread, 16-byte messages over loopback to a plain blocking echo server.
-*Alloc*
-is what one operation allocates, and `±` is JMH's 99.9 % confidence interval. These figures used the JDK's `poll`
-selector; with
-`epoll`, the default on Linux, the round trips were the same within the error bars.
+JMH, run of 2026-12-14: JDK 21, one fork, one thread, 16-byte messages over loopback to a plain blocking echo server. *Alloc*
+is what one operation allocates, and `±` is JMH's 99.9 % confidence interval. The selector is the JDK's default on Linux,
+`epoll`.
 
-Betty runs in two configurations: `STOCK`, its defaults, and `BUSY_SPIN`, with a busy spinning IO thread pinned to a
-core.
-`NIOBlockingBusySpin` and `NIONonBlockingBusySpin` are small clients written by hand on the JDK alone: what a library
-must
-come close to.
+Betty runs in three configurations: `STOCK`, its defaults; `BUSY_SPIN`, with a busy spinning IO thread pinned to a core; and
+`BUSY_POLL`, with `BusyPollSelectStrategy`. `NIOBlockingBusySpin` and `NIONonBlockingBusySpin` are small clients written by
+hand on the JDK alone: what a library must come close to.
 
 ### Round trip
 
@@ -28,52 +24,51 @@ One message out, then wait for its answer. Lower is better.
 
 | Client                      | Settings        |            µs/op | Alloc (B/op) |
 |-----------------------------|-----------------|-----------------:|-------------:|
-| `aeron`                     | `BUSY_SPIN`     |      6.86 ± 2.60 |       534.10 |
-| **`betty`**                 | **`BUSY_SPIN`** |  **8.72 ± 0.57** |    **0.070** |
-| `NIONonBlockingBusySpin`    | `BUSY_SPIN`     |      8.73 ± 1.13 |        0.008 |
-| `NIOBlockingBusySpin`       | `BUSY_SPIN`     |     10.93 ± 0.30 |        0.010 |
-| **`betty`**                 | **`STOCK`**     | **11.63 ± 0.32** |    **0.094** |
-| `netty`                     | `STOCK`         |     11.93 ± 1.10 |       429.89 |
-| `asynchronousSocketChannel` | `STOCK`         |    13.09 ± 12.07 |       165.57 |
-| `mina`                      | `STOCK`         |     13.64 ± 1.08 |       632.02 |
-| `jetty`                     | `STOCK`         |    22.71 ± 28.83 |       330.73 |
-| `aeron`                     | `STOCK`         |   191.59 ± 39.32 |        0.880 |
+| `aeron`                     | `BUSY_SPIN`     |      6.94 ± 2.62 |       437.60 |
+| `NIONonBlockingBusySpin`    | `BUSY_SPIN`     |      8.91 ± 0.38 |        0.009 |
+| **`betty`**                 | **`BUSY_SPIN`** |  **8.97 ± 1.49** |    **0.052** |
+| `NIOBlockingBusySpin`       | `BUSY_SPIN`     |     10.84 ± 0.40 |        0.011 |
+| **`betty`**                 | **`BUSY_POLL`** | **11.65 ± 0.38** |    **0.067** |
+| **`betty`**                 | **`STOCK`**     | **11.66 ± 0.27** |    **0.067** |
+| `netty`                     | `STOCK`         |     11.87 ± 1.19 |       429.92 |
+| `mina`                      | `STOCK`         |     12.68 ± 1.53 |       632.02 |
+| `asynchronousSocketChannel` | `STOCK`         |     17.72 ± 3.70 |       266.21 |
+| `jetty`                     | `STOCK`         |     18.91 ± 1.71 |       374.69 |
+| `aeron`                     | `STOCK`         |  194.39 ± 177.96 |         0.89 |
 
 ### Throughput
 
 1024 messages answered as a batch, counted per message. Higher is better.
 
-| Client                   | Settings        | Million messages/s | Alloc (B/op) |
-|--------------------------|-----------------|-------------------:|-------------:|
-| **`betty`**              | **`BUSY_SPIN`** |   **25.63 ± 0.44** |  **0.00032** |
-| `NIOBlockingBusySpin`    | `BUSY_SPIN`     |       25.00 ± 0.17 |      0.00004 |
-| **`betty`**              | **`STOCK`**     |   **24.99 ± 0.25** |  **0.00032** |
-| `NIONonBlockingBusySpin` | `BUSY_SPIN`     |       24.72 ± 0.44 |      0.00004 |
-| `netty`                  | `STOCK`         |       22.00 ± 4.54 |         0.84 |
-| `aeron`                  | `BUSY_SPIN`     |       18.06 ± 5.65 |         4.33 |
-| `jetty`                  | `STOCK`         |      13.13 ± 11.91 |         0.80 |
-| `aeron`                  | `STOCK`         |        4.82 ± 1.21 |      0.00096 |
-| `mina`                   | `STOCK`         |       3.70 ± 15.23 |        33.69 |
-
-`asynchronousSocketChannel` produced no throughput result in this run.
+| Client                      | Settings        | Million messages/s | Alloc (B/op) |
+|-----------------------------|-----------------|-------------------:|-------------:|
+| `NIOBlockingBusySpin`       | `BUSY_SPIN`     |       26.04 ± 0.26 |      0.00004 |
+| **`betty`**                 | **`BUSY_POLL`** |   **25.06 ± 0.08** |  **0.00023** |
+| `NIONonBlockingBusySpin`    | `BUSY_SPIN`     |       24.96 ± 0.14 |      0.00004 |
+| **`betty`**                 | **`BUSY_SPIN`** |   **24.93 ± 0.22** |  **0.00023** |
+| `netty`                     | `STOCK`         |      24.12 ± 10.43 |         0.84 |
+| **`betty`**                 | **`STOCK`**     |   **23.80 ± 0.23** |  **0.00024** |
+| `asynchronousSocketChannel` | `STOCK`         |      22.25 ± 10.94 |         0.44 |
+| `mina`                      | `STOCK`         |       20.30 ± 0.85 |        33.17 |
+| `jetty`                     | `STOCK`         |       18.51 ± 9.50 |         0.88 |
+| `aeron`                     | `BUSY_SPIN`     |       17.19 ± 6.38 |         5.04 |
+| `aeron`                     | `STOCK`         |        4.85 ± 0.86 |      0.00097 |
 
 ### What they show
 
-- **Betty costs no measurable latency over a selector loop written by hand**: 8.72 µs against 8.73. On throughput it is
-  nominally ahead, by less than the error bars.
-- **Allocation is the clear difference.** Less than a tenth of a byte per round trip, against 165 to 632 bytes for
-  Netty,
+- **Betty costs no measurable latency over a selector loop written by hand**: 8.97 µs against 8.91, well within the error
+  bars. On throughput it is level with the non-blocking one, and the blocking one is about 4 % ahead.
+- **Allocation is the clear difference.** Less than a tenth of a byte per round trip, against 266 to 632 bytes for Netty,
   Mina, Jetty and the JDK's asynchronous channels. The hot path allocates nothing; the fraction is one rare allocation
   averaged over the run.
-- **Against Netty at default settings the latencies overlap.** Betty is ahead once its IO thread spins, which Netty's
-  NIO
+- **Against Netty at default settings the latencies overlap.** Betty is ahead once its IO thread spins, which Netty's NIO
   transport does not offer.
-- **Aeron is nominally the fastest on latency**, but with an error bar that overlaps betty's, and it uses a protocol of
-  its
+- **`BUSY_POLL` gains nothing on round trips here**, because loopback has no network card to poll. See
+  [what it gains over a real network](#the-select-strategies-over-a-real-network).
+- **Aeron is nominally the fastest on latency**, but with an error bar that overlaps betty's, and it uses a protocol of its
   own rather than TCP: see [Compared to other I/O libraries](comparisons.md#aeron). Betty is ahead of it on throughput.
-- **Several results are too noisy to rank**: Jetty in both tables, Mina on throughput and `asynchronousSocketChannel`
-  have
-  error bars about as wide as their scores.
+- **Some throughputs are too noisy to rank**: Netty, Jetty and `asynchronousSocketChannel` have error bars of about
+  half their scores.
 
 The raw results of every run are in [`benchmarks/results`](../benchmarks/results); drop a file
 on <https://jmh.morethan.io/>
