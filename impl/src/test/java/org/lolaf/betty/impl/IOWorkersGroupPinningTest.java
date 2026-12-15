@@ -21,7 +21,6 @@ import com.github.valfirst.slf4jtest.TestLoggerFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
-import org.junit.jupiter.api.parallel.Isolated;
 import org.lolaf.betty.api.io.IOWorker;
 import org.lolaf.betty.api.io.IOWorkerLoadBalancer;
 import org.lolaf.betty.api.io.IOWorkersGroup;
@@ -47,7 +46,6 @@ import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.*;
 
 @EnabledOnOs(OS.LINUX)
-@Isolated("a warning is missed while another class is still starting SLF4J")
 class IOWorkersGroupPinningTest extends AbstractTest {
 
     private static final Duration REBALANCE_INTERVAL = Duration.ofMillis(20);

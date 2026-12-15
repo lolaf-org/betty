@@ -25,7 +25,7 @@ where betty uses [the JDK's](buffers.md).
 
 ## Aeron
 
-Aeron is the only one here that was nominally faster than betty on round trips, though too close to be sure. It is not TCP:
+Aeron is the only library here that was nominally faster than betty on round trips, though too close to be sure. It is not TCP:
 it has a reliable protocol of its own over UDP, so this compares two kinds of transport.
 
 - **Both ends must run Aeron.** Any program in any language can open a TCP connection; only Aeron can talk to Aeron. That is
@@ -37,8 +37,8 @@ In exchange it offers what TCP cannot, such as multicast and shared memory.
 
 ## Mina and Jetty
 
-Both block in the selector and allocate for each message. Jetty's I/O layer is made for its HTTP server. Their results in our
-benchmark varied a lot from one iteration to the next.
+Both block in the selector and allocate for each message. Jetty's I/O layer is made for its HTTP server. Jetty's throughput in
+our benchmark varied a lot from one iteration to the next.
 
 ## The JDK
 

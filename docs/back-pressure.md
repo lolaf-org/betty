@@ -31,8 +31,9 @@ for a free place, so your producer may be slowed down before it reaches the high
 make the queue and the [buffer pool](buffers.md#sizing-the-pool) large enough for all the messages that fit under the high
 mark.
 
-An IO thread never waits: its messages go straight to the socket, and into the queue only when the socket is full. If the queue
-is full too, the send fails and its callback says so.
+An IO thread never waits for its own sessions: its messages go straight to the socket, and into the queue only when the socket
+is full. If the queue is full too, the send fails and its callback says so. On the session of another IO thread it waits like
+any other thread, which [can freeze both](threading-model.md#forwarding-between-sessions).
 
 ## Pausing a session
 

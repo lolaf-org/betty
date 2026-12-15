@@ -1287,6 +1287,106 @@ class IOWorkerTest {
         assertThat(ran.await(10, TimeUnit.SECONDS)).isTrue();
     }
 
+    @Test
+    void aStopWhileASessionWithAFullQueueMovesDoesNotHoldTheWorkerItLeaves() throws Exception {
+        startWorker("full-move-source");
+        IOWorkerImpl target = startOtherWorker("full-move-target");
+        IOSession session = registerSession(new CountingListener());
+        IOSession staying = registerOtherSession(worker, new CountingListener());
+        CountDownLatch release = new CountDownLatch(1);
+        holdIOThread(registerOtherSession(target, new CountingListener()), release);
+        worker.migrateIOSession(session, target);
+        await().until(() -> !worker.getRegisteredSessions().contains(session));
+        for (int i = 0; i < IOSettings.builder().build().getTasksRingBufferSize(); i++) {
+            session.send(new byte[3]);
+        }
+        startDaemon(() -> session.stop(Deadline.immediate()));
+        await().pollDelay(Duration.ofMillis(300)).until(() -> !session.isStarted());
+
+        CountDownLatch ran = new CountDownLatch(1);
+        boolean servedWhileMoving;
+        try {
+            staying.processTask(ran::countDown);
+            servedWhileMoving = ran.await(2, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+        }
+
+        assertThat(servedWhileMoving).as("the worker the session leaves still serves its other sessions").isTrue();
+        await().until(() -> session.whenDisconnected().toCompletableFuture().isDone());
+    }
+
+    @Test
+    void theWorkerASessionLeavesNoLongerWritesToIt() throws Exception {
+        startWorker("send-after-detach-source");
+        IOWorkerImpl target = startOtherWorker("send-after-detach-target");
+        IOSession session = registerSession(new CountingListener());
+        IOSession staying = registerOtherSession(worker, new CountingListener());
+        CountDownLatch release = new CountDownLatch(1);
+        holdIOThread(registerOtherSession(target, new CountingListener()), release);
+        worker.migrateIOSession(session, target);
+        await().until(() -> !worker.getRegisteredSessions().contains(session));
+        peer.configureBlocking(false);
+        ByteBuffer received = ByteBuffer.allocate(2);
+
+        try {
+            CountDownLatch sent = new CountDownLatch(1);
+            staying.processTask(() -> {
+                session.send(new byte[]{1});
+                sent.countDown();
+            });
+            assertThat(sent.await(10, TimeUnit.SECONDS)).isTrue();
+            await().during(Duration.ofMillis(300)).atMost(Duration.ofSeconds(1)).until(() -> {
+                peer.read(received);
+                return received.position() == 0;
+            });
+        } finally {
+            release.countDown();
+        }
+
+        await().untilAsserted(() -> {
+            peer.read(received);
+            assertThat(received.position()).as("written by the worker taking the session").isEqualTo(1);
+        });
+    }
+
+    @Test
+    void theWorkerTakingASessionCanSendToItBeforeAttachingIt() throws Exception {
+        rebindWithoutReceiveBufferAutotuning();
+        startWorker("send-before-attach-source");
+        IOWorkerImpl target = startOtherWorker("send-before-attach-target");
+        IOSession session = registerSession(new CountingListener());
+        IOSession holder = registerOtherSession(target, new CountingListener());
+        ByteBuffer chunk = ByteBuffer.allocate(1024 * 1024).position(1024 * 1024);
+        AtomicInteger refused = new AtomicInteger();
+        AtomicReference<RuntimeException> thrown = new AtomicReference<>();
+        CountDownLatch holding = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(1);
+        holder.processTask(() -> {
+            holding.countDown();
+            await().until(() -> !worker.getRegisteredSessions().contains(session));
+            try {
+                for (int i = 0; i < 2 * IOSettings.DEFAULT_TASKS_RING_BUFFER_SIZE; i++) {
+                    session.send(chunk.duplicate(), null, (message, error, context) -> {
+                        if (error != null) {
+                            refused.incrementAndGet();
+                        }
+                    }, false);
+                }
+            } catch (RuntimeException e) {
+                thrown.set(e);
+            }
+            done.countDown();
+        });
+        assertThat(holding.await(10, TimeUnit.SECONDS)).isTrue();
+
+        worker.migrateIOSession(session, target);
+
+        assertThat(done.await(5, TimeUnit.SECONDS)).as("its sends do not wait for itself").isTrue();
+        assertThat(thrown).hasNullValue();
+        assertThat(refused).as("refused once its queue is full, like on any IO thread").hasPositiveValue();
+    }
+
     private IOSession pausedSessionMovingToABusyWorker(IOEventsListener listener, CountDownLatch release) throws Exception {
         startWorker("paused-move-source");
         IOWorkerImpl target = startOtherWorker("paused-move-target");

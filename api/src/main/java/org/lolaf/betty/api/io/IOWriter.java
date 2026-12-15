@@ -163,7 +163,8 @@ public interface IOWriter {
          * sent can read the message back in place rather than allocate a duplicate. Do not keep the buffer past the
          * call - a pooled one is returned to the pool immediately afterwards, and handed to the next message.
          *
-         * @param message               the message that was sent or not, may be null if message was build by a {@link ByteBufferBuilder#build()} that failed
+         * @param message               the message that was sent or not, flipped: its position is how much of it was written,
+         *                              all of it once sent. May be null if message was build by a {@link ByteBufferBuilder#build()} that failed
          * @param sendingError          the exception that occurred when sending the message or null if message has been sent
          * @param messageSendingContext the message sending context or null if non provided
          */

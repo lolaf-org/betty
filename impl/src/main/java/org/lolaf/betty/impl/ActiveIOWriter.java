@@ -116,6 +116,7 @@ final class ActiveIOWriter implements IOWriter {
                 return future;
             }
             callbacks.releaseContext(messageSendingContext);
+            returnIfPooled(message, ioBufferPoolByteBuffer);
             return CompletableFuture.failedFuture(writeRingFull());
         }
         int enqueuedBytes = writeWatermark.onEnqueued(message);
@@ -134,7 +135,8 @@ final class ActiveIOWriter implements IOWriter {
             }
             int enqueuedBytes = writeWatermark.onEnqueued(message);
             if (!afterOffer(offerOrDrainAndRetry(translateSendWithCallback, message, messageSentCallback, messageSendingContext, ioBufferPoolByteBuffer), enqueuedBytes)) {
-                callbacks.onFailed(writeRingFull(), null, messageSentCallback, messageSendingContext, message);
+                callbacks.onFailed(writeRingFull(), null, messageSentCallback, messageSendingContext, message.flip());
+                returnIfPooled(message, ioBufferPoolByteBuffer);
             }
             return;
         }
@@ -159,6 +161,7 @@ final class ActiveIOWriter implements IOWriter {
             int enqueuedBytes = writeWatermark.onEnqueued(message);
             if (!afterOffer(offerOrDrainAndRetry(translateSend, message, ioBufferPoolByteBuffer), enqueuedBytes)) {
                 ioEventsListener.onWriteFailure(session, message.flip());
+                returnIfPooled(message, ioBufferPoolByteBuffer);
             }
             return;
         }
@@ -209,6 +212,12 @@ final class ActiveIOWriter implements IOWriter {
         return accepted;
     }
 
+    private void returnIfPooled(ByteBuffer message, boolean ioBufferPoolByteBuffer) {
+        if (ioBufferPoolByteBuffer) {
+            ioBufferPool.returnByteBuffer(message);
+        }
+    }
+
     private void notifyQueued(ByteBufferBuilder byteBufferBuilder) {
         try {
             byteBufferBuilder.onQueued();
@@ -236,7 +245,8 @@ final class ActiveIOWriter implements IOWriter {
     }
 
     private boolean drainWriteQueue() {
-        if (session.isInsideWriteCycle() || session.isPaused()) {
+        // a session not attached yet has no key to take its write interest
+        if (session.isInsideWriteCycle() || session.isPaused() || !session.hasActiveSelectionKey()) {
             return false;
         }
         try {

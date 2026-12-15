@@ -53,7 +53,6 @@ class IOWorkerImpl implements IOWorker {
 
     private static final long RECEIVE_TIME_NOT_TAKEN = 0L;
     private static final int COMMANDS_PER_CYCLE = Integer.getInteger("IOWorker.commands.per.cycle", 16);
-    private static final ThreadLocal<Boolean> IO_WORKER_THREAD = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private final AtomicBoolean running;
     @Getter
     private final String name;
@@ -121,10 +120,6 @@ class IOWorkerImpl implements IOWorker {
         ioWorkerThread.setUncaughtExceptionHandler((t, e) -> log.error("CRITICAL: uncaught exception in IO Thread {}", t.getName(), e));
     }
 
-    static boolean isIOWorkerThread() {
-        return IO_WORKER_THREAD.get();
-    }
-
     private static void noWakeup() {
         // the strategy never waits long enough to need one
     }
@@ -154,7 +149,7 @@ class IOWorkerImpl implements IOWorker {
             IOStatsScheduler.getInstance().unregister(statsTask);
         }
         synchronized (registeredSessions) {
-            registeredSessions.forEach(s -> s.onIOWorkerStatsEnabled(enable));
+            registeredSessions.forEach(s -> s.onIOWorkerStatsEnabled(enable, isLoadMeasured()));
         }
     }
 
@@ -368,7 +363,7 @@ class IOWorkerImpl implements IOWorker {
         synchronized (registeredSessions) {
             // together, or statistics toggled in between would miss the session
             registeredSessions.add(session);
-            session.onIOWorkerStatsEnabled(isCollectingStatistics());
+            session.onIOWorkerStatsEnabled(isCollectingStatistics(), isLoadMeasured());
         }
         computeTrackReceiveTime();
         watchHandshake(session);
@@ -388,7 +383,7 @@ class IOWorkerImpl implements IOWorker {
     }
 
     private void runLoop() {
-        IO_WORKER_THREAD.set(Boolean.TRUE);
+        IOThreadContext.attachToCurrentThread();
         try {
             selectUntilStopped();
         } finally {
@@ -503,7 +498,7 @@ class IOWorkerImpl implements IOWorker {
         long totalCpuTime = 0;
         synchronized (registeredSessions) {
             for (IOSessionImpl session : registeredSessions) {
-                CpuTimeStats cpuTimes = session.onIOWorkerStats(new CpuTimeStats());
+                ActiveCpuTimeStats cpuTimes = session.onIOWorkerStats(new ActiveCpuTimeStats());
                 reportedStatistics.onReadCPUTimeTaken(this, session, cpuTimes.getReadCpuTimeInNanos());
                 reportedStatistics.onWriteCPUTimeTaken(this, session, cpuTimes.getWriteCpuTimeInNanos());
                 reportedStatistics.onTasksCPUTimeTaken(this, session, cpuTimes.getTasksCpuTimeInNanos());
@@ -822,6 +817,7 @@ class IOWorkerImpl implements IOWorker {
             registeredSessions.remove(session);
             handshakingSessions.remove(session);
             computeTrackReceiveTime();
+            session.onDetached(target);
             if (!target.submitAttachment(session, IOWorkerImpl.this, migration)) {
                 attach(session);
                 migration.completeExceptionally(target.stoppedException());
@@ -860,6 +856,7 @@ class IOWorkerImpl implements IOWorker {
         @Override
         public void onWorkerStopped() {
             migration.completeExceptionally(stoppedException());
+            session.onDetached(origin);
             if (!origin.submitAttachment(session, IOWorkerImpl.this, new CompletableFuture<>())) {
                 log.error("IOSession {} lost both its IO workers during a migration, closing it", session.getId());
                 session.closeNeverConnected();
@@ -874,10 +871,9 @@ class IOWorkerImpl implements IOWorker {
 
         @Override
         public void run() {
-            if (registeredSessions.contains(session)) {
+            if (session.isOnSelector(selector)) {
                 session.flushThenDisconnect(done);
-            } else {
-                // migrating: only the session's own queue follows it to its next worker
+            } else if (!session.submitDisconnectionToNextWorker(done)) {
                 session.queueDisconnection(done);
             }
         }

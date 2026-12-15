@@ -68,9 +68,7 @@ send the answer from there.
 That queue has 32 places (`tasksRingBufferSize`), shared with tasks. **When it is full, the sending thread waits for a free
 place.** Make it larger when threads of yours send in bursts, and the [buffer pool](buffers.md#sizing-the-pool) with it.
 
-**Two IO threads that send to each other's sessions can freeze for good**: if both queues are full, each thread waits for the
-other. A proxy that forwards messages between two sessions is the typical case. Serve both sessions from the same IO thread, or
-forward from a thread of your own. A larger queue only makes the freeze less likely.
+An IO thread waits too when it sends to a session of another IO thread, which can [freeze them both](#forwarding-between-sessions).
 
 When a single thread sends on a session, `multiThreadedWriteAPICalls(false)` gives it a faster queue. Two threads sending
 with that setting corrupt it, and the IO thread counts as one when your listener answers from `onRead`.
@@ -82,6 +80,34 @@ can leave before messages that other threads queued earlier.
 
 `orderedWrites(true)` gives the session one order for all threads. It puts the messages of the IO thread through the queue
 too, which [costs some latency](performance.md#one-order-across-threads).
+
+## Forwarding between sessions
+
+A proxy reads from one session and sends what it read on another. From `onRead`, the IO thread of the first session sends to
+the second, and when the second is served by another IO thread, the message goes into its queue. If that queue is full, the IO
+thread waits, and so do all its sessions. **When the other IO thread forwards the other way and finds this queue full too, both
+wait for ever.** Betty logs a warning when an IO thread has waited more than a second for the queue of another one.
+
+A larger `tasksRingBufferSize` only makes it less likely. To rule it out, do one of these:
+
+- **Serve both sessions from the same IO thread**, with a group of one thread for the server and the client. An IO thread never
+  waits for its own sessions: the message goes to the socket, or to the queue when the socket is full. When the queue is full too,
+  the send fails and its callback says so, so slow down on the [watermark events](back-pressure.md#watermarks) of the
+  session you send to. To use more cores, run several such proxies, each with its own group.
+
+  ```java
+  IOWorkersGroup proxyThread = IOWorkersGroupSettings.builder()
+          .id("proxy")
+          .ioThreadGroup(IOWorkersGroupSettings.IOThreadGroup.builder().ioThreadCount(1).build())
+          .build()
+          .newInstance();
+
+  Server server = ServerBuilder.builder().ioWorkersGroup(proxyThread).bindAddress(address).ioEventsListener(listener).build().newInstance();
+  Client client = ClientBuilder.builder().ioWorkersGroup(proxyThread).connectAddress(upstream).ioEventsListener(listener).build().newInstance();
+  ```
+
+- **Forward from a thread of your own.** Copy the message in `onRead` and hand it to that thread, which sends it. It may wait
+  for a full queue; the IO threads never do. It costs a copy and a thread hop on each message.
 
 ## Stopping
 

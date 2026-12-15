@@ -123,7 +123,8 @@ public interface IOEventsListener {
      * Called when a message write failure has occurred using an API call without callbacks like {@link IOWriter#send(ByteBuffer, boolean)} or {@link IOWriter#send(byte[])}
      *
      * @param session the session that failed to write
-     * @param message the message that did not go out, may be null if message was build by a {@link IOWriter.ByteBufferBuilder#build()} that failed
+     * @param message the message that did not go out, flipped: its position is how much of it was written before the failure.
+     *                May be null if message was build by a {@link IOWriter.ByteBufferBuilder#build()} that failed
      */
     default void onWriteFailure(IOSession session, ByteBuffer message) {
 

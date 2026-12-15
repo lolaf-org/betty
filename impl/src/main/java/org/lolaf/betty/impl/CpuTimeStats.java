@@ -15,21 +15,28 @@
  */
 package org.lolaf.betty.impl;
 
-import lombok.Getter;
+import org.lolaf.betty.api.stats.IOStats;
 
-@Getter
-final class CpuTimeStats {
-    long readCpuTimeInNanos;
-    long tasksCpuTimeInNanos;
-    long writeCpuTimeInNanos;
+/**
+ * The CPU time an IO thread spends on a session, measured only while its worker collects statistics.
+ */
+interface CpuTimeStats {
 
-    void reset() {
-        readCpuTimeInNanos = tasksCpuTimeInNanos = writeCpuTimeInNanos = 0;
-    }
+    /**
+     * @param ioStatsStartTime the start time the caller took from its {@link IOStats}, reused when the load is not measured
+     */
+    long startRead(long ioStatsStartTime);
 
-    void transfer(CpuTimeStats other) {
-        other.readCpuTimeInNanos = readCpuTimeInNanos;
-        other.tasksCpuTimeInNanos = tasksCpuTimeInNanos;
-        other.writeCpuTimeInNanos = writeCpuTimeInNanos;
-    }
+    /**
+     * @param ioStatsStartTime the start time the caller took from its {@link IOStats}, reused when the load is not measured
+     */
+    long startWrite(long ioStatsStartTime);
+
+    long startTask(IOStats ioStats);
+
+    void addRead(long startTime, IOStats ioStats);
+
+    void addWrite(long startTime, IOStats ioStats);
+
+    void addTask(long startTime, IOStats ioStats);
 }

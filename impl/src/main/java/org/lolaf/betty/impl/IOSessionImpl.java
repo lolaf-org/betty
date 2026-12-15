@@ -89,13 +89,14 @@ class IOSessionImpl implements IOSession {
     private final boolean trackReceiveTime;
     private final SessionTags tags;
     private final IOStats ioStats;
-    private final CpuTimeStats cpuTimeStats;
+    private final ActiveCpuTimeStats activeCpuTimeStats;
     private final IOWriter inactiveIOWriter;
     private final CompletableFuture<Void> disconnected;
     private final CompletionStage<Void> whenDisconnected;
     private volatile ConnectionState connectionState;
     @Getter(AccessLevel.PACKAGE)
     private boolean insideWriteCycle;
+    @Getter(AccessLevel.PACKAGE)
     private Thread ioWorkerThread;
     @Getter(AccessLevel.PACKAGE)
     private IOStats activeIOStats;
@@ -111,7 +112,9 @@ class IOSessionImpl implements IOSession {
     private Object attachment;
     private IOWriter ioWriter;
     private Runnable wakeupSelectorIfNeeded;
-    private boolean ioWorkerStatsEnabled;
+    // the worker taking it, from its detachment to its attachment; read only by the worker it leaves
+    private IOWorkerImpl movingTo;
+    private CpuTimeStats cpuTimeStats;
     private volatile boolean processingReadOperation;
     private boolean disconnectionAfterRead;
     // what was last asked, which the IO thread copies to the plain field the writes read
@@ -161,7 +164,8 @@ class IOSessionImpl implements IOSession {
         this.activeIOStats = ioStats.enabledByDefault() ? ioStats : IOStats.VoidStats.getInstance();
         this.trackReceiveTime = ioSettings.isTrackReceiveTime();
         this.tags = new SessionTags();
-        this.cpuTimeStats = new CpuTimeStats();
+        this.activeCpuTimeStats = new ActiveCpuTimeStats();
+        this.cpuTimeStats = InactiveCpuTimeStats.INSTANCE;
     }
 
     static void checkReadBufferSizes(IOSettings ioSettings) {
@@ -193,14 +197,13 @@ class IOSessionImpl implements IOSession {
         }
     }
 
-    void onIOWorkerStatsEnabled(boolean enabled) {
-        ioWorkerStatsEnabled = enabled;
-        cpuTimeStats.reset();
+    void onIOWorkerStatsEnabled(boolean enabled, boolean loadMeasured) {
+        activeCpuTimeStats.reset(loadMeasured);
+        cpuTimeStats = enabled ? activeCpuTimeStats : InactiveCpuTimeStats.INSTANCE;
     }
 
-    CpuTimeStats onIOWorkerStats(CpuTimeStats transferTo) {
-        cpuTimeStats.transfer(transferTo);
-        cpuTimeStats.reset();
+    ActiveCpuTimeStats onIOWorkerStats(ActiveCpuTimeStats transferTo) {
+        activeCpuTimeStats.transferTo(transferTo);
         return transferTo;
     }
 
@@ -251,7 +254,7 @@ class IOSessionImpl implements IOSession {
             return;
         }
         // two IO threads each waiting for the other to pause or resume one of its sessions would never wake up
-        if (IOWorkerImpl.isIOWorkerThread()) {
+        if (IOThreadContext.isIOThread()) {
             return;
         }
         try {
@@ -326,8 +329,25 @@ class IOSessionImpl implements IOSession {
         }
     }
 
+    /**
+     * From here on the session belongs to the target's IO thread: the one it leaves would otherwise keep writing to it
+     * while the target does.
+     */
+    void onDetached(IOWorkerImpl target) {
+        this.movingTo = target;
+        this.ioWorkerThread = target.getIoWorkerThread();
+    }
+
+    /**
+     * @return false when the session is not moving, or the worker taking it is stopping
+     */
+    boolean submitDisconnectionToNextWorker(CountDownLatch disconnection) {
+        return movingTo != null && movingTo.submitDisconnection(this, disconnection);
+    }
+
     void attachToIOWorker(IOWorkerImpl ioWorker) throws IOException {
         this.ownerWorker = ioWorker;
+        this.movingTo = null;
         this.ioWorkerThread = ioWorker.getIoWorkerThread();
         this.wakeupSelectorIfNeeded = ioWorker.getSelectorWakeupIfNeeded();
         this.selectionKey = socket.register(ioWorker.getSelector(), 0, this);
@@ -421,7 +441,7 @@ class IOSessionImpl implements IOSession {
             queueDisconnection(disconnection);
         }
         // two IO threads each waiting for the other to disconnect one of its sessions would never wake up
-        if (IOWorkerImpl.isIOWorkerThread()) {
+        if (IOThreadContext.isIOThread()) {
             return;
         }
         Duration wait = stopDeadline.getRemainingTime();
@@ -611,19 +631,11 @@ class IOSessionImpl implements IOSession {
     }
 
     void onOperationReadInternal(long localReceiveTimeInNanos) throws IOException {
-        if (ioWorkerStatsEnabled) {
-            long localReadStartTime = activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_READ);
-            long cpuTimeStart = cpuTimeInNanos(localReadStartTime);
-            processRead(localReceiveTimeInNanos, localReadStartTime);
-            cpuTimeStats.readCpuTimeInNanos += cpuTimeInNanos(activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_READ)) - cpuTimeStart;
-            return;
-        }
-        processRead(localReceiveTimeInNanos, activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_READ));
-    }
-
-    long cpuTimeInNanos(long ioStatsTimeInNanos) {
-        // an IOStats that is off or does not time the operation returns a constant, which would hide the load
-        return ownerWorker.isLoadMeasured() ? System.nanoTime() : ioStatsTimeInNanos;
+        CpuTimeStats localCpuTimeStats = cpuTimeStats;
+        long localReadStartTime = activeIOStats.getTimeInNanos(IOStats.Operation.IO_SOCKET_READ);
+        long cpuTimeStart = localCpuTimeStats.startRead(localReadStartTime);
+        processRead(localReceiveTimeInNanos, localReadStartTime);
+        localCpuTimeStats.addRead(cpuTimeStart, activeIOStats);
     }
 
     void processRead(long localReceiveTimeInNanos, long localReadStartTime) throws IOException {
@@ -661,11 +673,7 @@ class IOSessionImpl implements IOSession {
 
     void onOperationWriteInternal() throws IOException {
         // a read that overflows the queue writes it, and its own time already includes that
-        if (ioWorkerStatsEnabled && !processingReadOperation) {
-            queue.processPendingRequestsWithStats(cpuTimeStats);
-            return;
-        }
-        queue.processPendingRequests();
+        queue.processPendingRequests(processingReadOperation ? InactiveCpuTimeStats.INSTANCE : cpuTimeStats);
     }
 
     /**

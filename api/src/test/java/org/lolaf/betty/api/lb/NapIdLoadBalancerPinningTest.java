@@ -20,7 +20,6 @@ import com.github.valfirst.slf4jtest.TestLogger;
 import com.github.valfirst.slf4jtest.TestLoggerFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Isolated;
 import org.lolaf.betty.api.io.IOSession;
 import org.lolaf.betty.api.io.IOWorker;
 import org.slf4j.event.Level;
@@ -41,7 +40,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-@Isolated("a warning is missed while another class is still starting SLF4J")
 class NapIdLoadBalancerPinningTest {
 
     private final TestLogger logger = TestLoggerFactory.getTestLogger(RxQueueCpus.class);
