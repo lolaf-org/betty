@@ -98,6 +98,10 @@ SERVER_SSH=<host> SERVER_ADDRESS=<address> benchmarks/busy-poll/run.sh
 25 to 30 µs, so 2 µs of extra work in the server could move the median by 28 µs. Percentiles that cluster at regular
 distances are the sign of it. Compare the modes over loopback too, where only the software differs.
 
+**Keep the client out of the way.** Put its network interrupts on one of its fastest cores, as `host-setup.sh` does, and check them
+again after a reboot, which can move them. On a slower core, the client's own interrupt handling took that whole core and held
+every mode to the same rate. Modes that all stop at the same p50 as fast as possible are the sign of it.
+
 ## Measuring `orderedWrites`
 
 `BettyClient` answers reads from the IO thread, so `IOSettings.orderedWrites` decides whether each answer is a socket
