@@ -154,7 +154,7 @@ class IOWorkerImpl implements IOWorker {
             IOStatsScheduler.getInstance().unregister(statsTask);
         }
         synchronized (registeredSessions) {
-            registeredSessions.forEach(s -> s.onIOWorkerStatsEnabled(enable));
+            registeredSessions.forEach(s -> s.onIOWorkerStatsEnabled(enable, isLoadMeasured()));
         }
     }
 
@@ -368,7 +368,7 @@ class IOWorkerImpl implements IOWorker {
         synchronized (registeredSessions) {
             // together, or statistics toggled in between would miss the session
             registeredSessions.add(session);
-            session.onIOWorkerStatsEnabled(isCollectingStatistics());
+            session.onIOWorkerStatsEnabled(isCollectingStatistics(), isLoadMeasured());
         }
         computeTrackReceiveTime();
         watchHandshake(session);
@@ -503,7 +503,7 @@ class IOWorkerImpl implements IOWorker {
         long totalCpuTime = 0;
         synchronized (registeredSessions) {
             for (IOSessionImpl session : registeredSessions) {
-                CpuTimeStats cpuTimes = session.onIOWorkerStats(new CpuTimeStats());
+                ActiveCpuTimeStats cpuTimes = session.onIOWorkerStats(new ActiveCpuTimeStats());
                 reportedStatistics.onReadCPUTimeTaken(this, session, cpuTimes.getReadCpuTimeInNanos());
                 reportedStatistics.onWriteCPUTimeTaken(this, session, cpuTimes.getWriteCpuTimeInNanos());
                 reportedStatistics.onTasksCPUTimeTaken(this, session, cpuTimes.getTasksCpuTimeInNanos());
