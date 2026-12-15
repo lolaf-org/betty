@@ -245,7 +245,8 @@ final class ActiveIOWriter implements IOWriter {
     }
 
     private boolean drainWriteQueue() {
-        if (session.isInsideWriteCycle() || session.isPaused()) {
+        // a session not attached yet has no key to take its write interest
+        if (session.isInsideWriteCycle() || session.isPaused() || !session.hasActiveSelectionKey()) {
             return false;
         }
         try {

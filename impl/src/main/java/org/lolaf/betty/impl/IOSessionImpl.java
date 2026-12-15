@@ -113,7 +113,6 @@ class IOSessionImpl implements IOSession {
     private IOWriter ioWriter;
     private Runnable wakeupSelectorIfNeeded;
     // the worker taking it, from its detachment to its attachment; read only by the worker it leaves
-    @Setter(AccessLevel.PACKAGE)
     private IOWorkerImpl movingTo;
     private CpuTimeStats cpuTimeStats;
     private volatile boolean processingReadOperation;
@@ -328,6 +327,15 @@ class IOSessionImpl implements IOSession {
         if (hasActiveSelectionKey()) {
             selectionKey.cancel();
         }
+    }
+
+    /**
+     * From here on the session belongs to the target's IO thread: the one it leaves would otherwise keep writing to it
+     * while the target does.
+     */
+    void onDetached(IOWorkerImpl target) {
+        this.movingTo = target;
+        this.ioWorkerThread = target.getIoWorkerThread();
     }
 
     /**

@@ -817,7 +817,7 @@ class IOWorkerImpl implements IOWorker {
             registeredSessions.remove(session);
             handshakingSessions.remove(session);
             computeTrackReceiveTime();
-            session.setMovingTo(target);
+            session.onDetached(target);
             if (!target.submitAttachment(session, IOWorkerImpl.this, migration)) {
                 attach(session);
                 migration.completeExceptionally(target.stoppedException());
@@ -856,6 +856,7 @@ class IOWorkerImpl implements IOWorker {
         @Override
         public void onWorkerStopped() {
             migration.completeExceptionally(stoppedException());
+            session.onDetached(origin);
             if (!origin.submitAttachment(session, IOWorkerImpl.this, new CompletableFuture<>())) {
                 log.error("IOSession {} lost both its IO workers during a migration, closing it", session.getId());
                 session.closeNeverConnected();
