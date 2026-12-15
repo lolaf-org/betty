@@ -17,6 +17,7 @@ package org.lolaf.betty.impl;
 
 import lombok.AccessLevel;
 import lombok.Getter;
+import lombok.RequiredArgsConstructor;
 import org.lolaf.betty.api.io.IOBufferPool;
 import org.lolaf.betty.api.io.IOEventsListener;
 import org.lolaf.betty.api.io.IOWriter.ByteBufferBuilder;
@@ -27,6 +28,7 @@ import org.lolaf.ringos.idling.BackoffIdleStrategy;
 import org.lolaf.ringos.idling.RetryStrategy;
 import org.lolaf.ringos.rb.RingBuffer;
 import org.lolaf.ringos.rb.RingBufferFactory;
+import org.lolaf.ringos.threading.FastThreadLocal;
 
 import java.io.EOFException;
 import java.io.IOException;
@@ -73,8 +75,8 @@ final class SessionQueue {
         this.ioThreadRequests = RingBufferFactory.build(ioSettings.isMultiThreadedWriteAPICalls() || ioSettings.isOrderedWrites()
                 ? RingBufferFactory.AccessType.SINGLE_CONSUMER_MULTI_PRODUCER
                 : RingBufferFactory.AccessType.SINGLE_CONSUMER_SINGLE_PRODUCER, ioSettings.getTasksRingBufferSize(), IOThreadRequest::new);
-        this.writesRetryStrategy = getRetryStrategy(this::onWritesQueueFull);
-        this.tasksRetryStrategy = getRetryStrategy(this::onTasksQueueFull);
+        this.writesRetryStrategy = new QueueRetryStrategy(session, this::onWritesQueueFull);
+        this.tasksRetryStrategy = new QueueRetryStrategy(session, this::onTasksQueueFull);
         this.translateTask = IOThreadRequest::translate;
         this.localIOThreadRequest = new IOThreadRequest(0);
         this.localIOThreadWorkRequestConsumer = localIOThreadRequest::transferFromPoll;
@@ -85,26 +87,6 @@ final class SessionQueue {
         if (bufferOut != null) {
             bufferOut.position(bufferOut.limit());
         }
-    }
-
-    private RetryStrategy getRetryStrategy(Runnable onQueueFull) {
-        return new RetryStrategy() {
-            private final BackoffIdleStrategy idleStrategy = new BackoffIdleStrategy();
-
-            @Override
-            public void reset() {
-                idleStrategy.reset();
-                onQueueFull.run();
-                IOThreadContext.onQueueWaitStart();
-            }
-
-            @Override
-            public boolean awaitRetry() {
-                idleStrategy.idle();
-                IOThreadContext.onQueueWaitRetry(session);
-                return session.hasIOThreadLeft();
-            }
-        };
     }
 
     boolean offerTask(Runnable task, BiConsumer<Runnable, Exception> callback) {
@@ -390,5 +372,28 @@ final class SessionQueue {
     private void reportCancelled(IOThreadRequest threadRequest) {
         callbacks.onFailed(new EOFException("Cancelled socket write on IOSession " + session.getId() + " due to disconnection"),
                 threadRequest.writeFuture, threadRequest.messageSentCallback, threadRequest.messageSendingContext, threadRequest.byteBuffer);
+    }
+
+    @RequiredArgsConstructor
+    private static final class QueueRetryStrategy implements RetryStrategy {
+        // one per thread, as ringos requires: a thread waits on one queue at a time, so it serves its sends and tasks alike
+        private static final FastThreadLocal<BackoffIdleStrategy> WAIT_BACKOFF = FastThreadLocal.withInitial(BackoffIdleStrategy::new);
+
+        private final IOSessionImpl session;
+        private final Runnable onQueueFull;
+
+        @Override
+        public void reset() {
+            WAIT_BACKOFF.get().reset();
+            onQueueFull.run();
+            IOThreadContext.onQueueWaitStart();
+        }
+
+        @Override
+        public boolean awaitRetry() {
+            WAIT_BACKOFF.get().idle();
+            IOThreadContext.onQueueWaitRetry(session);
+            return session.hasIOThreadLeft();
+        }
     }
 }
