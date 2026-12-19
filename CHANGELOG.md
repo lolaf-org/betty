@@ -11,6 +11,17 @@ matching `[x.y.z]:` link definition at the foot of the file.
 
 ## [Unreleased]
 
+### Added
+
+- **`SelectStrategy.onQueuedWorkDone`**, called after the IO thread handled messages or tasks that other threads queued. Only
+  a strategy of your own that waits longer the longer it is idle needs it: start its wait over there.
+
+### Changed
+
+- **Sending from a thread other than the IO thread, or with ordered writes, is faster**: the IO thread writes the message as
+  soon as it is woken, without first asking the system whether the socket is ready. It only does so when the socket is full.
+- **`IOWorkerStats.onSelectedKeysCount` no longer counts those sends**, so it is lower for the same traffic.
+
 ## [0.9.7] - 2026-12-15
 
 ### Added

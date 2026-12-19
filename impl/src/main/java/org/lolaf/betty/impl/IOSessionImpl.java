@@ -78,6 +78,7 @@ class IOSessionImpl implements IOSession {
     private final boolean sharedIOBufferPool;
     @Getter(AccessLevel.PACKAGE)
     private final RemoteSessionsFilter remoteSessionsFilter;
+    @Getter(AccessLevel.PACKAGE)
     private final SessionQueue queue;
     @Getter(AccessLevel.PACKAGE)
     private final AtomicBoolean started;
@@ -111,7 +112,6 @@ class IOSessionImpl implements IOSession {
     private ByteBuffer readBuffer;
     private Object attachment;
     private IOWriter ioWriter;
-    private Runnable wakeupSelectorIfNeeded;
     // the worker taking it, from its detachment to its attachment; read only by the worker it leaves
     private IOWorkerImpl movingTo;
     private CpuTimeStats cpuTimeStats;
@@ -122,7 +122,7 @@ class IOSessionImpl implements IOSession {
     @Getter(AccessLevel.PACKAGE)
     private boolean paused;
     @Getter(AccessLevel.PACKAGE)
-    private IOWorkerImpl ownerWorker;
+    private volatile IOWorkerImpl ownerWorker;
 
     public IOSessionImpl(boolean clientSession, SocketChannel socket, BaseBuilder baseBuilder, IOSettings ioSettings, RemoteSessionsFilter remoteSessionsFilter,
                          IOBufferPool sharedIOBufferPool) {
@@ -349,7 +349,6 @@ class IOSessionImpl implements IOSession {
         this.ownerWorker = ioWorker;
         this.movingTo = null;
         this.ioWorkerThread = ioWorker.getIoWorkerThread();
-        this.wakeupSelectorIfNeeded = ioWorker.getSelectorWakeupIfNeeded();
         this.selectionKey = socket.register(ioWorker.getSelector(), 0, this);
         applyPauseRequest();
     }
@@ -585,31 +584,41 @@ class IOSessionImpl implements IOSession {
     }
 
     private void enqueueTask(Runnable task, BiConsumer<Runnable, Exception> callback) {
-        if (!queue.offerTask(task, callback)) {
+        if (!queue.offerTask(task, callback) || connectionState == ConnectionState.DISCONNECTED) {
             callback.accept(task, new EOFException("Cannot process IOTask on disconnected session " + id));
             return;
         }
-        try {
-            selectionKey.interestOpsOr(SelectionKey.OP_WRITE);
-            wakeupSelectorIfNeeded.run();
-        } catch (CancelledKeyException ex) {
-            // not disconnected, so detached for a migration: the new worker runs the task
-            if (connectionState == ConnectionState.DISCONNECTED) {
-                callback.accept(task, new EOFException("Cannot process IOTask on disconnected session " + id));
-            }
+        queue.signalIOThread();
+    }
+
+    /**
+     * Has the IO thread write the message just queued. A paused session writes it once it is resumed.
+     */
+    void signalIOThreadUnlessPaused() {
+        if (!pauseRequested) {
+            queue.signalIOThread();
         }
     }
 
-    void registerWriteOperationIfNeeded() {
-        if (paused) {
+    /**
+     * Handles what other threads queued. IO thread only.
+     */
+    final void handleQueuedWork() throws IOException {
+        boolean waitingForSocket = (selectionKey.interestOps() & SelectionKey.OP_WRITE) != 0;
+        if (waitingForSocket || pauseRequested && !queue.hasQueuedTask()) {
             return;
         }
+        onOperationWrite();
+    }
+
+    /**
+     * Has the selector resume the write once the socket has room. IO thread only.
+     */
+    void resumeWriteWhenWritable() {
         try {
             selectionKey.interestOpsOr(SelectionKey.OP_WRITE);
-            wakeupSelectorIfNeeded.run();
         } catch (CancelledKeyException ex) {
-            // disconnected, or moving: the new worker registers the session for writes when it takes it. Waiting for
-            // that would freeze an IO thread sending to a session that is moving to it
+            // disconnected, or moving: the new worker registers the session for writes when it takes it
         }
     }
 

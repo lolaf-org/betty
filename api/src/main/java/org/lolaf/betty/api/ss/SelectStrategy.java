@@ -64,6 +64,14 @@ public interface SelectStrategy {
     int select(Selector selector, Consumer<SelectionKey> selectionKeyConsumer) throws IOException;
 
     /**
+     * Called on the IO thread, between two {@link #select}, after it handled messages or tasks other threads queued: work
+     * that is not in the count of ready keys. A strategy that waits longer the longer it is idle starts over here.
+     */
+    default void onQueuedWorkDone() {
+        // nothing to do
+    }
+
+    /**
      * Applies whatever thread-level setup this strategy needs, called by the IO thread on itself before its
      * select loop starts.
      * <p>

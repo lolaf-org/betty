@@ -205,7 +205,7 @@ final class ActiveIOWriter implements IOWriter {
 
     private boolean afterOffer(boolean accepted, int enqueuedBytes) {
         if (accepted) {
-            session.registerWriteOperationIfNeeded();
+            session.signalIOThreadUnlessPaused();
         } else {
             writeWatermark.onDequeued(enqueuedBytes);
         }

@@ -121,8 +121,8 @@ public interface IOWorkerStats {
      * Number of selected IO keys since last period
      *
      * @param ioWorker          the worker
-     * @param selectedKeysCount how many keys its selector returned over the period; near zero means it is
-     *                          spinning on an idle selector
+     * @param selectedKeysCount how many keys its selector returned over the period, which leaves out most sends
+     *                          from other threads
      */
     default void onSelectedKeysCount(IOWorker ioWorker, int selectedKeysCount) {
 

@@ -60,6 +60,7 @@ final class SessionQueue {
     private final Consumer<IOThreadRequest> localIOThreadWorkRequestConsumer;
     // the message being written, kept while the socket has not taken all of it
     private final IOThreadRequest pendingWrite;
+    private final SessionsWithQueuedWork.Entry queuedWorkEntry;
     private volatile boolean writesQueueFull;
     private volatile boolean tasksQueueFull;
 
@@ -81,6 +82,7 @@ final class SessionQueue {
         this.localIOThreadRequest = new IOThreadRequest(0);
         this.localIOThreadWorkRequestConsumer = localIOThreadRequest::transferFromPoll;
         this.pendingWrite = new IOThreadRequest(0);
+        this.queuedWorkEntry = new SessionsWithQueuedWork.Entry(session);
     }
 
     private static void discardRemaining(ByteBuffer bufferOut) {
@@ -91,6 +93,17 @@ final class SessionQueue {
 
     boolean offerTask(Runnable task, BiConsumer<Runnable, Exception> callback) {
         return ioThreadRequests.offerRetrying(translateTask, task, callback, tasksRetryStrategy);
+    }
+
+    /**
+     * Has the IO thread handle what was just queued. A session no worker has, not started or moving, needs no signal:
+     * the worker that takes it starts by writing what it has queued.
+     */
+    void signalIOThread() {
+        IOWorkerImpl worker = session.getOwnerWorker();
+        if (worker != null) {
+            worker.signalQueuedWork(queuedWorkEntry);
+        }
     }
 
     int getSize() {
@@ -176,7 +189,7 @@ final class SessionQueue {
             // cycle this one has nowhere to rethrow it to, and the cleanup below is the whole of what is left
         } finally {
             if (!isFullyWritten(message)) {
-                session.registerWriteOperationIfNeeded();
+                session.resumeWriteWhenWritable();
             } else {
                 if (ioBufferPoolByteBuffer) {
                     ioBufferPool.returnByteBuffer(message);
@@ -208,7 +221,7 @@ final class SessionQueue {
                 maxWritableBytesCount -= writePolledMessage(ioStats, cpuTimeStats);
             }
         }
-        clearWriteInterestUnlessRequeued();
+        updateWriteInterest(maxWritableBytesCount);
     }
 
     private int writePolledMessage(IOStats ioStats, CpuTimeStats cpuTimeStats) throws IOException {
@@ -232,11 +245,13 @@ final class SessionQueue {
         return isPendingWriteFullyWritten() && maxWritableBytesCount >= 0;
     }
 
-    private void clearWriteInterestUnlessRequeued() {
+    private void updateWriteInterest(int maxWritableBytesCount) {
         SelectionKey selectionKey = session.getSelectionKey();
-        selectionKey.interestOpsAnd(~SelectionKey.OP_WRITE);
-        if (hasUnsentMessages()) {
+        // anything else left in the ring was queued since, and its sender signals it
+        if (!canContinueProcessingIOThreadRequests(maxWritableBytesCount) && hasUnsentMessages()) {
             selectionKey.interestOpsOr(SelectionKey.OP_WRITE);
+        } else {
+            selectionKey.interestOpsAnd(~SelectionKey.OP_WRITE);
         }
     }
 
