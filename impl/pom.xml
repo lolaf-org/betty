@@ -4,7 +4,7 @@
     <parent>
         <groupId>org.lolaf.betty</groupId>
         <artifactId>betty-parent</artifactId>
-        <version>0.9.8</version>
+        <version>0.9.9-SNAPSHOT</version>
     </parent>
 
     <artifactId>betty-impl</artifactId>
