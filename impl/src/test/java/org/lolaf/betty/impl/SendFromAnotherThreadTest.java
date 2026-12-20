@@ -16,6 +16,9 @@
 package org.lolaf.betty.impl;
 
 import org.junit.jupiter.api.Test;
+import org.lolaf.betty.api.Client;
+import org.lolaf.betty.api.io.IOEventsListener;
+import org.lolaf.betty.api.io.IOWorkersGroup;
 import org.lolaf.betty.api.settings.IOSettings;
 import org.lolaf.betty.api.settings.IOWorkersGroupSettings;
 import org.lolaf.betty.api.ss.WakeupSelectStrategy;
@@ -35,6 +38,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.hamcrest.Matchers.equalTo;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -48,6 +52,7 @@ class SendFromAnotherThreadTest extends AbstractTest {
     private static final int MESSAGE_SIZE = 8;
 
     private final WritableKeysCounter selectStrategy;
+    private IOWorkersGroup clientIOWorkers;
 
     SendFromAnotherThreadTest() {
         this.selectStrategy = new WritableKeysCounter();
@@ -97,6 +102,30 @@ class SendFromAnotherThreadTest extends AbstractTest {
     }
 
     @Test
+    void aMessageQueuedFromOnDisconnectedOfAnotherSessionOfTheIOThreadIsNotLeftBehind() {
+        AtomicInteger received = connect(true);
+        IOEventsListener stoppedSessionListener = getIOEventsListenerMock();
+        doAnswer(invocation -> {
+            send(1);
+            return null;
+        }).when(stoppedSessionListener).onDisconnected(any());
+        Client stoppedClient = getTestClientBuilder().toBuilder()
+                .id("stopped")
+                .ioEventsListener(stoppedSessionListener)
+                .ioWorkersGroup(clientIOWorkers)
+                .build().newInstance();
+        stoppedClient.start();
+        try {
+            waitForConnection(stoppedSessionListener).stop(Deadline.immediate());
+
+            // sooner than the client's reconnection, which wakes the IO thread
+            await().atMost(Duration.ofMillis(500)).untilAtomic(received, equalTo(MESSAGE_SIZE));
+        } finally {
+            stoppedClient.stop(Deadline.immediate());
+        }
+    }
+
+    @Test
     void aPausedSessionWritesNothingUntilItIsResumed() {
         AtomicInteger received = connect(false);
         clientIOsession.pause(Deadline.immediate());
@@ -126,17 +155,18 @@ class SendFromAnotherThreadTest extends AbstractTest {
     }
 
     private AtomicInteger connect(boolean orderedWrites) {
+        clientIOWorkers = IOWorkersGroupSettings.builder()
+                .id("client-" + port)
+                .ioThreadGroup(IOWorkersGroupSettings.IOThreadGroup.builder()
+                        .name("client")
+                        .ioThreadCount(1)
+                        .selectStrategy(selectStrategy)
+                        .build())
+                .build().newInstance();
         setupTestEnvAndWaitForConnections(
                 getTestClientBuilder().toBuilder()
                         .ioSettings(IOSettings.builder().orderedWrites(orderedWrites).multiThreadedWriteAPICalls(true).build())
-                        .ioWorkersGroup(IOWorkersGroupSettings.builder()
-                                .id("client-" + port)
-                                .ioThreadGroup(IOWorkersGroupSettings.IOThreadGroup.builder()
-                                        .name("client")
-                                        .ioThreadCount(1)
-                                        .selectStrategy(selectStrategy)
-                                        .build())
-                                .build().newInstance())
+                        .ioWorkersGroup(clientIOWorkers)
                         .build(),
                 getTestServerBuilder());
         return trapReceivedBytesCount(serverIoEventsListener, serverClientIOsession);

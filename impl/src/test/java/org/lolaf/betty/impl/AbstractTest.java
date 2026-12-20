@@ -148,7 +148,7 @@ public abstract class AbstractTest {
                 .build();
     }
 
-    private static IOEventsListener getIOEventsListenerMock() {
+    static IOEventsListener getIOEventsListenerMock() {
         IOEventsListener mock = mock(IOEventsListener.class);
         // a mock answers false where the interface defaults to true, which on this one means "do not connect at all"
         when(mock.isReadyToConnect(any())).thenReturn(true);

@@ -449,18 +449,13 @@ class IOWorkerImpl implements IOWorker {
             } catch (IOException ex) {
                 log.error("CRITICAL: IOException occurred in IO thread {}", ioWorkerThread.getName(), ex);
             }
-            if (hasPendingCommands) {
-                hasPendingCommands = false;
-                runPendingCommands();
-            }
+            runPendingCommandsIfNeeded();
+            expireTimedOutHandshakesIfNeeded();
+            // last: the commands and handshakes above may queue work, and the next select must not park on it
+            handleQueuedWork();
             if (trackReceiveTime) {
                 localReceiveTime = RECEIVE_TIME_NOT_TAKEN;
             }
-            if (!handshakingSessions.isEmpty()) {
-                // a peer that connects and then says nothing produces no readiness events: only looking finds it
-                expireTimedOutHandshakes();
-            }
-            handleQueuedWork();
         }
         // must do a last select now to cleanly close all incoming socket and acceptors bound to the selector
         try {
@@ -521,7 +516,11 @@ class IOWorkerImpl implements IOWorker {
         }
     }
 
-    private void runPendingCommands() {
+    private void runPendingCommandsIfNeeded() {
+        if (!hasPendingCommands) {
+            return;
+        }
+        hasPendingCommands = false;
         for (int i = 0; i < commandsPerCycle; i++) {
             IOWorkerCommand command = pendingCommands.poll();
             if (command == null) {
@@ -713,7 +712,11 @@ class IOWorkerImpl implements IOWorker {
         }
     }
 
-    private void expireTimedOutHandshakes() {
+    private void expireTimedOutHandshakesIfNeeded() {
+        if (handshakingSessions.isEmpty()) {
+            return;
+        }
+        // a peer that connects and then says nothing produces no readiness events: only looking finds it
         long nowInNanos = System.nanoTime();
         // backwards: a listener told of a timeout may open a connection, which adds its session at the end
         for (int i = handshakingSessions.size() - 1; i >= 0; i--) {
