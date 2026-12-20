@@ -73,6 +73,8 @@ class IOWorkerImpl implements IOWorker {
     private final Queue<IOWorkerCommand> pendingCommands;
     // a burst of commands, such as a flood of new connections, still leaves the registered sessions their IO
     private final int commandsPerCycle;
+    private final SessionsWithQueuedWork sessionsWithQueuedWork;
+    private final Consumer<IOSessionImpl> queuedWorkHandler;
     private final IOThreadPinning ioThreadPinning;
     private final AtomicReference<Integer> requestedCpu;
     @Getter
@@ -86,8 +88,7 @@ class IOWorkerImpl implements IOWorker {
     private volatile boolean enabledStatistics;
     private volatile boolean hasPendingCommands;
     private boolean commandsClosed;
-    @Getter(AccessLevel.PACKAGE)
-    private Runnable selectorWakeupIfNeeded;
+    private volatile Runnable selectorWakeupIfNeeded;
 
     IOWorkerImpl(String name, IOWorkersGroupSettings ioWorkersGroupSettings, IOWorkersGroupSettings.IOThreadGroup threadGroup) {
         this(name, ioWorkersGroupSettings, threadGroup, COMMANDS_PER_CYCLE);
@@ -111,6 +112,8 @@ class IOWorkerImpl implements IOWorker {
                 ? ExponentialMovingAverage.fromTimeWindow(ioWorkersGroupSettings.getWorkersLoadEMATimeWindow(), ioWorkerStatistics.getStatsResolution()) : null;
         this.statsTask = this::runStats;
         this.pendingCommands = new ConcurrentLinkedQueue<>();
+        this.sessionsWithQueuedWork = new SessionsWithQueuedWork();
+        this.queuedWorkHandler = this::handleQueuedWorkOf;
         this.ioThreadPinning = new IOThreadPinning(CLibraryApi::get);
         this.requestedCpu = new AtomicReference<>();
         this.selectorWakeupIfNeeded = IOWorkerImpl::noWakeup;
@@ -395,6 +398,9 @@ class IOWorkerImpl implements IOWorker {
             }
             closePendingConnections();
             stopSessions();
+            // nothing is selected from here on: a sender that has yet to see its session move passes the signal on itself
+            selectorWakeupIfNeeded = this::signalNewWorkersOfMovedSessions;
+            signalNewWorkersOfMovedSessions();
         }
     }
 
@@ -443,16 +449,12 @@ class IOWorkerImpl implements IOWorker {
             } catch (IOException ex) {
                 log.error("CRITICAL: IOException occurred in IO thread {}", ioWorkerThread.getName(), ex);
             }
-            if (hasPendingCommands) {
-                hasPendingCommands = false;
-                runPendingCommands();
-            }
+            runPendingCommandsIfNeeded();
+            expireTimedOutHandshakesIfNeeded();
+            // last: the commands and handshakes above may queue work, and the next select must not park on it
+            handleQueuedWork();
             if (trackReceiveTime) {
                 localReceiveTime = RECEIVE_TIME_NOT_TAKEN;
-            }
-            if (!handshakingSessions.isEmpty()) {
-                // a peer that connects and then says nothing produces no readiness events: only looking finds it
-                expireTimedOutHandshakes();
             }
         }
         // must do a last select now to cleanly close all incoming socket and acceptors bound to the selector
@@ -461,10 +463,64 @@ class IOWorkerImpl implements IOWorker {
         } catch (IOException e) {
             log.info("Failed to call Selector selectNow to finalize IOWorker", e);
         }
+        handleQueuedWork();
         log.info("IO Worker thread {} stopped", Thread.currentThread().getName());
     }
 
-    private void runPendingCommands() {
+    /**
+     * Called by any thread, once it has queued a message or a task for one of this worker's sessions.
+     */
+    void signalQueuedWork(SessionsWithQueuedWork.Entry sessionEntry) {
+        if (sessionsWithQueuedWork.add(sessionEntry) && Thread.currentThread() != ioWorkerThread) {
+            selectorWakeupIfNeeded.run();
+        }
+    }
+
+    private void handleQueuedWork() {
+        if (sessionsWithQueuedWork.isEmpty()) {
+            return;
+        }
+        sessionsWithQueuedWork.drainTo(queuedWorkHandler);
+        selectStrategy.onQueuedWorkDone();
+        if (!sessionsWithQueuedWork.isEmpty()) {
+            // a callback of the writes above queued more from this thread, and the next select must not park on it
+            selectorWakeupIfNeeded.run();
+        }
+    }
+
+    private void handleQueuedWorkOf(IOSessionImpl session) {
+        if (!session.isOnSelector(selector)) {
+            signalNewWorkerIfMoved(session);
+            return;
+        }
+        try {
+            session.handleQueuedWork();
+        } catch (CancelledKeyException ex) {
+            onCancelledKey(session);
+        } catch (Exception ex) {
+            onSessionFailure(session, ex);
+        }
+    }
+
+    private void signalNewWorkersOfMovedSessions() {
+        sessionsWithQueuedWork.drainTo(this::signalNewWorkerIfMoved);
+    }
+
+    /**
+     * For a session that left this worker just as work was queued for it: its new worker may have handled its queue before
+     * that work was in it. One still moving needs nothing, see {@link SessionQueue#signalIOThread()}.
+     */
+    private void signalNewWorkerIfMoved(IOSessionImpl session) {
+        if (session.getOwnerWorker() != this) {
+            session.getQueue().signalIOThread();
+        }
+    }
+
+    private void runPendingCommandsIfNeeded() {
+        if (!hasPendingCommands) {
+            return;
+        }
+        hasPendingCommands = false;
         for (int i = 0; i < commandsPerCycle; i++) {
             IOWorkerCommand command = pendingCommands.poll();
             if (command == null) {
@@ -527,26 +583,32 @@ class IOWorkerImpl implements IOWorker {
         } catch (CancelledKeyException ex) {
             // can happen when stopping the session
             if (key.attachment() instanceof IOSessionImpl) {
-                IOSessionImpl ioSession = ((IOSessionImpl) key.attachment());
-                if (ioSession.isStarted()) {
-                    log.error("Key is cancelled with still started session");
-                }
+                onCancelledKey((IOSessionImpl) key.attachment());
             }
-            log.debug("Key is cancelled");
         } catch (Exception ex) {
             if (key.attachment() instanceof IOSessionImpl) {
-                IOSessionImpl ioSession = (IOSessionImpl) key.attachment();
-                // clean socket close will trigger an EOFException
-                if (!(ex instanceof EOFException)) {
-                    ioSession.getIoEventsListener().onError(ioSession, ex);
-                }
-                // important give no deadline or it will try to flush messages still in buffer
-                // however here we have a terminal an IO error
-                ioSession.stop(org.lolaf.ringos.Deadline.immediate());
+                onSessionFailure((IOSessionImpl) key.attachment(), ex);
             } else {
                 log.error("Unexpected error occurred", ex);
             }
         }
+    }
+
+    private void onCancelledKey(IOSessionImpl ioSession) {
+        if (ioSession.isStarted()) {
+            log.error("Key is cancelled with still started session");
+        }
+        log.debug("Key is cancelled");
+    }
+
+    private void onSessionFailure(IOSessionImpl ioSession, Exception ex) {
+        // clean socket close will trigger an EOFException
+        if (!(ex instanceof EOFException)) {
+            ioSession.getIoEventsListener().onError(ioSession, ex);
+        }
+        // important give no deadline or it will try to flush messages still in buffer
+        // however here we have a terminal an IO error
+        ioSession.stop(org.lolaf.ringos.Deadline.immediate());
     }
 
     private void processSelectionKey(SelectionKey key) throws IOException {
@@ -650,7 +712,11 @@ class IOWorkerImpl implements IOWorker {
         }
     }
 
-    private void expireTimedOutHandshakes() {
+    private void expireTimedOutHandshakesIfNeeded() {
+        if (handshakingSessions.isEmpty()) {
+            return;
+        }
+        // a peer that connects and then says nothing produces no readiness events: only looking finds it
         long nowInNanos = System.nanoTime();
         // backwards: a listener told of a timeout may open a connection, which adds its session at the end
         for (int i = handshakingSessions.size() - 1; i >= 0; i--) {
@@ -730,7 +796,7 @@ class IOWorkerImpl implements IOWorker {
                 : new SecureIOSession(clientSession, socket, baseBuilder, ioSettingsForSession, remoteSessionsFilter, sharedIOBufferPool);
     }
 
-    void onSessionStopped(IOSession ioSession) {
+    void onSessionStopped(IOSessionImpl ioSession) {
         registeredSessions.remove(ioSession);
         computeTrackReceiveTime();
     }

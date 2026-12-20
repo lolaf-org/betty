@@ -83,6 +83,11 @@ public class IdleStrategySelectStrategy implements SelectStrategy {
     }
 
     @Override
+    public void onQueuedWorkDone() {
+        idleStrategy.reset();
+    }
+
+    @Override
     public int select(Selector selector, Consumer<SelectionKey> selectionKeyConsumer) throws IOException {
         int selectedKeys = selector.selectNow(selectionKeyConsumer);
         idleStrategy.idle(selectedKeys);

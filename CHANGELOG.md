@@ -11,6 +11,26 @@ matching `[x.y.z]:` link definition at the foot of the file.
 
 ## [Unreleased]
 
+## [0.9.8] - 2026-12-20
+
+### Added
+
+- **`SelectStrategy.onQueuedWorkDone`**, called after the IO thread handled messages or tasks that other threads queued. Only
+  a strategy of your own that waits longer the longer it is idle needs it: start its wait over there.
+
+### Changed
+
+- **Sending from a thread other than the IO thread, or with ordered writes, is faster**: the IO thread writes the message as
+  soon as it is woken, without first asking the system whether the socket is ready. It only does so when the socket is full.
+  In our benchmarks, against 0.9.7:
+  - a round trip with ordered writes takes about 13 % less time, whatever the select strategy;
+  - `send` from another thread returns 16 to 30 % sooner with the default select strategy. When the IO thread busy spins, it
+    goes from 11 % sooner, with a `ByteBufferBuilder`, to 4 % later (under 1 ns), with a borrowed buffer and no callback;
+  - throughput, and round trips without ordered writes, are unchanged.
+- **`IOWorkerStats.onSelectedKeysCount` reports a lower number for the same traffic.** It counts how many times the system told
+  an IO thread that a connection, some data or room to write was waiting, and those sends no longer ask it. If you alert on
+  it, review the threshold: an IO thread that only sends can now report near zero while it is busy.
+
 ## [0.9.7] - 2026-12-15
 
 ### Added
@@ -265,6 +285,7 @@ depends on [ringos](https://github.com/lolaf-org/ringos) and SLF4J and nothing e
   not time an operation returns a constant and no clock call is made for it, so measurement is genuinely free when it
   is off. A receive timestamp is handed to `onRead` under its own setting.
 
+[0.9.8]: https://github.com/lolaf-org/betty/releases/tag/v0.9.8
 [0.9.7]: https://github.com/lolaf-org/betty/releases/tag/v0.9.7
 [0.9.6]: https://github.com/lolaf-org/betty/releases/tag/v0.9.6
 [0.9.5]: https://github.com/lolaf-org/betty/releases/tag/v0.9.5
