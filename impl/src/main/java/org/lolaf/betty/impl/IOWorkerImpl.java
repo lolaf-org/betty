@@ -796,7 +796,7 @@ class IOWorkerImpl implements IOWorker {
                 : new SecureIOSession(clientSession, socket, baseBuilder, ioSettingsForSession, remoteSessionsFilter, sharedIOBufferPool);
     }
 
-    void onSessionStopped(IOSession ioSession) {
+    void onSessionStopped(IOSessionImpl ioSession) {
         registeredSessions.remove(ioSession);
         computeTrackReceiveTime();
     }
