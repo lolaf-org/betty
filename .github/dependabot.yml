@@ -8,6 +8,12 @@ updates:
     commit-message:
       prefix: ci
 
+    # Each shared workflow counts as its own dependency: a release would open one pull request per file
+    groups:
+      lolaf-workflows:
+        patterns:
+          - "lolaf-org/workflows*"
+
   - package-ecosystem: maven
     directory: /
     schedule:
