@@ -1,5 +1,6 @@
 # Line endings are decided here rather than by each contributor's core.autocrlf, so a clone is identical everywhere.
 * text=auto
-*.cmd text eol=crlf
+# as committed: Dependabot commits the Maven wrapper with CRLF, which git would otherwise report as modified
+*.cmd -text
 *.sh text eol=lf
 mvnw text eol=lf
