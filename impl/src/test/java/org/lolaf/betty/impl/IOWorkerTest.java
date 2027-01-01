@@ -1660,6 +1660,83 @@ class IOWorkerTest {
                 .isLessThan(GENEROUS_DEADLINE.dividedBy(2).toMillis());
     }
 
+    @Test
+    void aWorkerStoppedFromItsOwnIOThreadDisconnectsItsSessionsAndClosesItsSelector() throws Exception {
+        startWorker("self-stopping-worker");
+        IOWorkerImpl stoppingWorker = worker;
+        IOSession session = registerSession(new CountingListener());
+
+        session.processTask(() -> stoppingWorker.stop(Deadline.immediate()));
+
+        assertThat(session.whenDisconnected().toCompletableFuture()).succeedsWithin(Duration.ofSeconds(10));
+        await().atMost(Duration.ofSeconds(10)).until(() -> !stoppingWorker.isThreadAlive());
+        assertThat(stoppingWorker.getSelector().isOpen()).isFalse();
+    }
+
+    @Test
+    void aWorkerStoppedByAnInterruptedThreadIsDeadBeforeStopReturns() throws Exception {
+        startWorker("interrupted-stop-worker");
+        IOSession session = registerSession(new CountingListener());
+
+        Thread.currentThread().interrupt();
+        worker.stop(Deadline.immediate());
+        boolean stillInterrupted = Thread.interrupted();
+
+        assertThat(worker.isThreadAlive()).as("the IO thread outlived the stop that returned").isFalse();
+        assertThat(stillInterrupted).as("the caller still sees its interruption").isTrue();
+        assertThat(session.whenDisconnected().toCompletableFuture()).isCompleted();
+    }
+
+    @Test
+    void twoIOThreadsStoppingEachOthersWorkersFromOnReadBothEnd() throws Exception {
+        CyclicBarrier bothInACallback = new CyclicBarrier(2);
+        startWorker("stopping-the-other");
+        IOWorkerImpl otherWorker = startOtherWorker("stopping-the-other-too");
+        IOSession session = registerSession(stoppingOnRead(otherWorker, bothInACallback));
+        IOSession otherSession = registerOtherSession(otherWorker, stoppingOnRead(worker, bothInACallback));
+
+        writeToPeer("stop the other");
+        ((SocketChannel) otherChannels.get(1)).write(ByteBuffer.wrap(new byte[]{1}));
+
+        assertBothEnd(otherWorker, session, otherSession);
+    }
+
+    @Test
+    void twoIOThreadsStoppingEachOthersWorkersFromATaskBothEnd() throws Exception {
+        CyclicBarrier bothInACallback = new CyclicBarrier(2);
+        startWorker("stopping-the-other");
+        IOWorkerImpl otherWorker = startOtherWorker("stopping-the-other-too");
+        IOSession session = registerSession(new CountingListener());
+        IOSession otherSession = registerOtherSession(otherWorker, new CountingListener());
+
+        session.processTask(() -> stopOnceBothAreInACallback(otherWorker, bothInACallback));
+        otherSession.processTask(() -> stopOnceBothAreInACallback(worker, bothInACallback));
+
+        assertBothEnd(otherWorker, session, otherSession);
+    }
+
+    private void assertBothEnd(IOWorkerImpl otherWorker, IOSession session, IOSession otherSession) {
+        assertThat(session.whenDisconnected().toCompletableFuture()).succeedsWithin(Duration.ofSeconds(10));
+        assertThat(otherSession.whenDisconnected().toCompletableFuture()).succeedsWithin(Duration.ofSeconds(10));
+        await().atMost(Duration.ofSeconds(10)).until(() -> !worker.isThreadAlive() && !otherWorker.isThreadAlive());
+    }
+
+    private static IOEventsListener stoppingOnRead(IOWorkerImpl stopped, CyclicBarrier bothInACallback) {
+        return (session, message, localReceiveTimeInNanos) -> {
+            message.position(message.limit());
+            stopOnceBothAreInACallback(stopped, bothInACallback);
+        };
+    }
+
+    private static void stopOnceBothAreInACallback(IOWorkerImpl stopped, CyclicBarrier bothInACallback) {
+        try {
+            bothInACallback.await(10, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+        stopped.stop(Deadline.immediate());
+    }
+
     /**
      * A session stopped from inside its own read callback, which is how a protocol usually ends one - a Logout arrives
      * and the handler takes the connection down.
