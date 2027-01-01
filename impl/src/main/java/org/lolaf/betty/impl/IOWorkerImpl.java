@@ -209,7 +209,8 @@ class IOWorkerImpl implements IOWorker {
     }
 
     /**
-     * Returns only once this worker's thread is dead. The stop deadline param has no effect
+     * Returns only once this worker's thread is dead, unless called from an IO thread: one never waits for itself, and an
+     * interruption ends its wait for another. The stop deadline param has no effect
      */
     @Override
     public IOWorkerImpl stop(org.lolaf.ringos.Deadline stopDeadline) {
@@ -222,13 +223,6 @@ class IOWorkerImpl implements IOWorker {
         // a strategy that parks in select() would otherwise only notice the stop on the next readiness event
         selectorWakeupIfNeeded.run();
         awaitIOWorkerThreadDeath();
-        registeredSessions.clear();
-        try {
-            selector.close();
-        } catch (IOException e) {
-            log.error("Failed to close selector", e);
-        }
-        selector = null;
         return this;
     }
 
@@ -238,12 +232,23 @@ class IOWorkerImpl implements IOWorker {
                 log.error("IO worker thread {} is stopping itself from within its own thread, abnormal", getName());
                 return;
             }
+            ioWorkerThread.interrupt();
+            joinIOWorkerThread();
+        }
+    }
+
+    private void joinIOWorkerThread() {
+        boolean interrupted = false;
+        // two IO threads stopping each other's workers interrupt each other: waiting on would last for ever
+        while (isThreadAlive() && !(interrupted && IOThreadContext.isIOThread())) {
             try {
-                ioWorkerThread.interrupt();
                 ioWorkerThread.join();
             } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+                interrupted = true;
             }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -391,16 +396,33 @@ class IOWorkerImpl implements IOWorker {
             selectUntilStopped();
         } finally {
             // also on an Error: a session's disconnection only ever runs on its IO thread, so this is its last chance
-            closeCommands();
-            // outside the lock: returning a session to its origin takes that worker's lock
-            for (IOWorkerCommand command = pendingCommands.poll(); command != null; command = pendingCommands.poll()) {
-                command.onWorkerStopped();
+            try {
+                disconnectEverything();
+            } finally {
+                registeredSessions.clear();
+                closeSelector();
             }
-            closePendingConnections();
-            stopSessions();
-            // nothing is selected from here on: a sender that has yet to see its session move passes the signal on itself
-            selectorWakeupIfNeeded = this::signalNewWorkersOfMovedSessions;
-            signalNewWorkersOfMovedSessions();
+        }
+    }
+
+    private void disconnectEverything() {
+        closeCommands();
+        // outside the lock: returning a session to its origin takes that worker's lock
+        for (IOWorkerCommand command = pendingCommands.poll(); command != null; command = pendingCommands.poll()) {
+            command.onWorkerStopped();
+        }
+        closePendingConnections();
+        stopSessions();
+        // nothing is selected from here on: a sender that has yet to see its session move passes the signal on itself
+        selectorWakeupIfNeeded = this::signalNewWorkersOfMovedSessions;
+        signalNewWorkersOfMovedSessions();
+    }
+
+    private void closeSelector() {
+        try {
+            selector.close();
+        } catch (IOException e) {
+            log.error("Failed to close selector", e);
         }
     }
 

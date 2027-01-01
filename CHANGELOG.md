@@ -11,6 +11,16 @@ matching `[x.y.z]:` link definition at the foot of the file.
 
 ## [Unreleased]
 
+## [0.9.9] - 2027-01-01
+
+### Fixed
+
+- **Stopping a client or a server from an interrupted thread could leave connections open**, without `onDisconnected`, and log
+  "CRITICAL: uncaught exception in IO Thread". `stop` could also return while an IO thread was still running. It now waits for
+  the IO threads to end, then leaves the thread interrupted, as it found it.
+- **Stopping a client or a server from one of its own callbacks could leave connections open** in the same way.
+- **Two IO threads could freeze when each stopped the other's client or server** from `onRead`.
+
 ## [0.9.8] - 2026-12-20
 
 ### Added
@@ -285,6 +295,7 @@ depends on [ringos](https://github.com/lolaf-org/ringos) and SLF4J and nothing e
   not time an operation returns a constant and no clock call is made for it, so measurement is genuinely free when it
   is off. A receive timestamp is handed to `onRead` under its own setting.
 
+[0.9.9]: https://github.com/lolaf-org/betty/releases/tag/v0.9.9
 [0.9.8]: https://github.com/lolaf-org/betty/releases/tag/v0.9.8
 [0.9.7]: https://github.com/lolaf-org/betty/releases/tag/v0.9.7
 [0.9.6]: https://github.com/lolaf-org/betty/releases/tag/v0.9.6
